@@ -16,7 +16,7 @@ mod udp_transport;
 pub use udp_buffers::udp_buffer_stats;
 
 pub use backlog::{note_backlog, set_backlog_hook};
-pub use byte_transport::{AnyByteTransport, BoxFuture, ByteTransport};
+pub use byte_transport::{AnyByteTransport, BoxFuture, ByteTransport, TcpDirection};
 pub use datagram_transport::DatagramTransport;
 pub(crate) use dial::socket_host;
 pub use dial::{DialResolution, Dialer, Platform, SystemPlatform};

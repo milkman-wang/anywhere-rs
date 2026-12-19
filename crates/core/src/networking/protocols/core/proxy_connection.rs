@@ -6,9 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 
 use crate::Result;
-use crate::networking::transport::{BoxFuture, ConnectionAttempt};
+use crate::networking::transport::{BoxFuture, ConnectionAttempt, TcpDirection, TcpTransport};
 
 pub trait ProxyConnection: Send + Sync + 'static {
+    /// Return a TCP transport only when this direction can bypass all framing.
+    fn direct_tcp(&self, _direction: TcpDirection) -> Option<&TcpTransport> {
+        None
+    }
+
     fn is_connected(&self) -> bool;
 
     fn send_raw(&self, data: Bytes) -> impl Future<Output = Result<()>> + Send;
@@ -27,6 +32,8 @@ pub trait ProxyConnection: Send + Sync + 'static {
 }
 
 trait ErasedProxyConnection: Send + Sync {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport>;
+
     fn is_connected(&self) -> bool;
     fn send_raw(&self, data: Bytes) -> BoxFuture<'_, Result<()>>;
     fn receive_raw(&self) -> BoxFuture<'_, Result<Option<Bytes>>>;
@@ -36,6 +43,10 @@ trait ErasedProxyConnection: Send + Sync {
 }
 
 impl<T: ProxyConnection> ErasedProxyConnection for T {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        ProxyConnection::direct_tcp(self, direction)
+    }
+
     fn is_connected(&self) -> bool {
         ProxyConnection::is_connected(self)
     }
@@ -126,30 +137,40 @@ impl AnyProxyConnection {
         Ok(self)
     }
 
+    pub fn record_transfer(&self, direction: TcpDirection, len: usize) {
+        let counter = match direction {
+            TcpDirection::Upload => &self.0.bytes_sent,
+            TcpDirection::Download => {
+                if len != 0
+                    && let Some(attempt) = &self.1
+                {
+                    attempt.note_payload();
+                }
+                &self.0.bytes_received
+            }
+        };
+        counter.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
     pub async fn send(&self, data: Bytes) -> Result<()> {
-        self.0
-            .bytes_sent
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.record_transfer(TcpDirection::Upload, data.len());
         self.0.connection.send_raw(data).await
     }
 
     pub async fn receive(&self) -> Result<Option<Bytes>> {
         let received = self.0.connection.receive_raw().await?;
         if let Some(data) = &received {
-            if !data.is_empty()
-                && let Some(attempt) = &self.1
-            {
-                attempt.note_payload();
-            }
-            self.0
-                .bytes_received
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.record_transfer(TcpDirection::Download, data.len());
         }
         Ok(received)
     }
 }
 
 impl ProxyConnection for AnyProxyConnection {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        self.0.connection.direct_tcp(direction)
+    }
+
     fn is_connected(&self) -> bool {
         self.0.connection.is_connected()
     }

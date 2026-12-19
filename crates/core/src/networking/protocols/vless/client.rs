@@ -244,7 +244,7 @@ impl<'a> VlessClient<'a> {
             transport
         };
         if let Some(initial) = self.vision_initial {
-            let inner = VlessConnection::established(transport, 0, false);
+            let inner = VlessConnection::new(transport, false);
             Vision::open(inner, self.settings.uuid, initial)
                 .await
                 .traced(Wire::Vless, "Vision intro", None)

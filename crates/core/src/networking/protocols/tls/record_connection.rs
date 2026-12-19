@@ -11,7 +11,7 @@ use super::tls12_key_derivation::Tls12CipherSuite;
 use super::tls12_record::Tls12Direction;
 use crate::crypto::aead::{Aead, TAG_LEN};
 use crate::models::TlsVersion;
-use crate::networking::transport::{ByteTransport, MAX_RECEIVE_LEN};
+use crate::networking::transport::{ByteTransport, MAX_RECEIVE_LEN, TcpDirection, TcpTransport};
 use crate::{AnywhereError, Error, Result, TlsError, TlsRecordError};
 
 pub(super) const CONTENT_CHANGE_CIPHER_SPEC: u8 = 0x14;
@@ -445,6 +445,14 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
 }
 
 impl<T: ByteTransport> ByteTransport for TlsRecordConnection<T> {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        // A read of the last TLS record can also contain the first direct bytes.
+        if direction == TcpDirection::Download && !self.ingress.try_lock().ok()?.buffer.is_empty() {
+            return None;
+        }
+        self.transport.direct_tcp(direction)
+    }
+
     async fn send_direct(&self, data: Bytes) -> Result<()> {
         self.send_raw(data).await
     }
@@ -519,6 +527,40 @@ mod tests {
             closed: false,
             failure: None,
         }
+    }
+
+    #[tokio::test]
+    async fn direct_copy_waits_for_the_last_record_and_raw_tail() {
+        use crate::networking::transport::AnyByteTransport;
+        use socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let tcp = TcpTransport::new(
+            tokio::net::TcpStream::from_std(socket.into()).unwrap(),
+            String::new(),
+        );
+        let mut wire = Vec::new();
+        direction()
+            .seal(b"last", CONTENT_APPLICATION_DATA, &mut wire)
+            .unwrap();
+        wire.extend_from_slice(b"tail");
+        let record = AnyByteTransport::new(TlsRecordConnection::new(
+            AnyByteTransport::new(tcp),
+            Tls13CipherSuite::Aes128GcmSha256,
+            direction(),
+            direction(),
+            Vec::new(),
+            None,
+            &wire,
+        ));
+        assert_eq!(record.receive().await.unwrap().unwrap(), &b"last"[..]);
+        assert!(record.direct_tcp(TcpDirection::Upload).is_some());
+        assert!(record.direct_tcp(TcpDirection::Download).is_none());
+        assert_eq!(
+            record.receive_direct().await.unwrap().unwrap(),
+            &b"tail"[..]
+        );
+        assert!(record.direct_tcp(TcpDirection::Download).is_some());
     }
 
     #[test]

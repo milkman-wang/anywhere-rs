@@ -50,21 +50,22 @@ impl Response {
 }
 
 pub(super) struct VlessConnection<T> {
-    transport: T,
+    pub(super) transport: T,
     udp: bool,
     response: Mutex<Response>,
 }
 
 impl<T: ByteTransport> VlessConnection<T> {
+    pub fn new(transport: T, udp: bool) -> Self {
+        Self {
+            transport,
+            udp,
+            response: Mutex::default(),
+        }
+    }
+
     pub fn established(transport: T, initial_len: usize, udp: bool) -> AnyProxyConnection {
-        AnyProxyConnection::with_bytes_sent(
-            Self {
-                transport,
-                udp,
-                response: Mutex::default(),
-            },
-            initial_len,
-        )
+        AnyProxyConnection::with_bytes_sent(Self::new(transport, udp), initial_len)
     }
 }
 

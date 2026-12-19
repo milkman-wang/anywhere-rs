@@ -3,9 +3,11 @@ use std::sync::{Mutex, PoisonError};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::connection::VlessConnection;
 use super::error;
 use crate::crypto::random;
 use crate::networking::protocols::core::{AnyProxyConnection, ProxyConnection};
+use crate::networking::transport::{AnyByteTransport, ByteTransport, TcpDirection, TcpTransport};
 use crate::utilities::uuid::Uuid;
 use crate::{ProxyError, Result};
 
@@ -235,7 +237,7 @@ impl Reader {
 }
 
 pub(super) struct Vision {
-    inner: AnyProxyConnection,
+    inner: VlessConnection<AnyByteTransport>,
     traffic: Mutex<Traffic>,
     reader: AsyncMutex<Reader>,
     writer: AsyncMutex<Writer>,
@@ -243,7 +245,7 @@ pub(super) struct Vision {
 
 impl Vision {
     pub async fn open(
-        inner: AnyProxyConnection,
+        inner: VlessConnection<AnyByteTransport>,
         id: Uuid,
         initial: Bytes,
     ) -> Result<AnyProxyConnection> {
@@ -270,6 +272,20 @@ impl Vision {
 }
 
 impl ProxyConnection for Vision {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        let direct = match direction {
+            TcpDirection::Upload => self.writer.try_lock().ok()?.phase == Phase::Direct,
+            TcpDirection::Download => {
+                let reader = self.reader.try_lock().ok()?;
+                reader.phase == Phase::Direct && reader.buffer.is_empty()
+            }
+        };
+        if !direct {
+            return None;
+        }
+        self.inner.transport.direct_tcp(direction)
+    }
+
     fn is_connected(&self) -> bool {
         self.inner.is_connected()
     }
@@ -322,6 +338,48 @@ impl ProxyConnection for Vision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_direct_directions_expose_the_socket() {
+        use socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let tcp = TcpTransport::new(
+            tokio::net::TcpStream::from_std(socket.into()).unwrap(),
+            String::new(),
+        );
+        let vision = Vision {
+            inner: VlessConnection::new(AnyByteTransport::new(tcp), false),
+            traffic: Mutex::default(),
+            reader: AsyncMutex::new(Reader {
+                id: None,
+                phase: Phase::Padded,
+                buffer: Bytes::new(),
+            }),
+            writer: AsyncMutex::new(Writer {
+                id: None,
+                phase: Phase::Padded,
+            }),
+        };
+        assert!(vision.direct_tcp(TcpDirection::Upload).is_none());
+        assert!(vision.direct_tcp(TcpDirection::Download).is_none());
+        let last = vision
+            .reader
+            .lock()
+            .await
+            .decode(Bytes::from_static(&[DIRECT, 0, 1, 0, 0, 42]))
+            .unwrap();
+        assert_eq!(last, &[42][..]);
+        assert!(vision.direct_tcp(TcpDirection::Download).is_some());
+        vision.writer.lock().await.phase = Phase::Wrapped;
+        assert!(vision.direct_tcp(TcpDirection::Upload).is_none());
+        vision.writer.lock().await.phase = Phase::Direct;
+        let proxy = AnyProxyConnection::new(vision);
+        assert!(proxy.direct_tcp(TcpDirection::Upload).is_some());
+        proxy.record_transfer(TcpDirection::Upload, 123);
+        proxy.record_transfer(TcpDirection::Download, 456);
+        assert_eq!((proxy.bytes_sent(), proxy.bytes_received()), (123, 456));
+    }
 
     #[test]
     fn padded_block_shares_content_and_switches_at_the_boundary() {

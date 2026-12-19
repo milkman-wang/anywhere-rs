@@ -202,6 +202,15 @@ impl TcpTransport {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Borrow the socket for an exclusive relay in a direction with no pending framing.
+    pub fn stream(&self) -> Result<Arc<TcpStream>> {
+        self.active()
+    }
+
+    pub async fn cancelled(&self) {
+        self.cancellation.cancelled().await;
+    }
+
     fn active(&self) -> Result<Arc<TcpStream>> {
         if self.cancellation.is_lost() {
             return Err(self.stranded());
@@ -599,6 +608,10 @@ fn connect_in_progress(error: &io::Error) -> bool {
 }
 
 impl ByteTransport for TcpTransport {
+    fn direct_tcp(&self, _: super::TcpDirection) -> Option<&TcpTransport> {
+        Some(self)
+    }
+
     fn is_ready(&self) -> bool {
         let state = self.lock();
         state.stream.is_some() && state.failure.is_none()

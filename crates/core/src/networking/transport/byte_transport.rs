@@ -5,11 +5,23 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 
+use super::TcpTransport;
 use crate::Result;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpDirection {
+    Upload,
+    Download,
+}
+
 pub trait ByteTransport: Send + Sync + 'static {
+    /// Socket used by send_direct or receive_direct once any buffered input is drained.
+    fn direct_tcp(&self, _direction: TcpDirection) -> Option<&TcpTransport> {
+        None
+    }
+
     fn is_ready(&self) -> bool {
         true
     }
@@ -58,6 +70,8 @@ pub trait ByteTransport: Send + Sync + 'static {
 }
 
 trait ErasedByteTransport: Send + Sync {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport>;
+
     fn is_ready(&self) -> bool;
     fn send_now(&self, data: &[u8]) -> bool;
     fn send(&self, data: Bytes) -> BoxFuture<'_, Result<()>>;
@@ -74,6 +88,10 @@ trait ErasedByteTransport: Send + Sync {
 }
 
 impl<T: ByteTransport> ErasedByteTransport for T {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        ByteTransport::direct_tcp(self, direction)
+    }
+
     fn is_ready(&self) -> bool {
         ByteTransport::is_ready(self)
     }
@@ -124,6 +142,10 @@ impl AnyByteTransport {
 }
 
 impl ByteTransport for AnyByteTransport {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        self.0.direct_tcp(direction)
+    }
+
     fn is_ready(&self) -> bool {
         self.0.is_ready()
     }
