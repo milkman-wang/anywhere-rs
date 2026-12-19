@@ -45,7 +45,7 @@ impl Tunnel {
         Self::start_with_offload(dialer, config, writers, false)
     }
 
-    /// 启用卸载时，接收端必须处理 OutboundPacket::tcp_offload。
+    /// With offload enabled, receivers must handle OutboundPacket::tcp_offload.
     pub fn start_with_offload(
         dialer: Dialer,
         config: TunnelConfig,
@@ -55,7 +55,7 @@ impl Tunnel {
         if !(1..=16).contains(&writers) || writers > config.output_capacity {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "无效的 TUN 写队列数",
+                "invalid TUN writer count",
             ));
         }
         let tunnel = Self::build(dialer, config, writers, tcp_offload)?;
@@ -107,7 +107,7 @@ impl Tunnel {
         }
     }
 
-    /// ranges 指定同一读缓冲中去掉设备前缀后的 IP 包范围。
+    /// Each range contains an IP packet without its device prefix in the shared read buffer.
     pub fn input_owned_batch(
         &self,
         data: Vec<u8>,

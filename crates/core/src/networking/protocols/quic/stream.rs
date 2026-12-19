@@ -9,7 +9,7 @@ use super::{MAX_VARINT, QuicConnection, quic_error, stream_error};
 use crate::networking::transport::{ByteTransport, MAX_RECEIVE_LEN};
 use crate::{QuicError, Result};
 
-// 避免单个慢读流反复扩容并让小切片持有整个多 MiB 接收窗口。
+// Bound each allocation so small slices cannot pin a multi-megabyte receive window.
 #[derive(Default)]
 pub(super) struct Inbox {
     chunks: VecDeque<Bytes>,
@@ -20,8 +20,8 @@ pub(super) struct Inbox {
 impl Inbox {
     pub fn push(&mut self, data: Bytes) {
         self.len += data.len();
-        // 补洞后引擎已把连续数据重组成独立的大块，可直接入队。
-        // 超过交付上限的块仍分开存储，避免小切片长期占住整个接收窗口。
+        // Gap fills may deliver large contiguous chunks ready for queuing.
+        // Split larger chunks at the delivery limit to release storage promptly.
         if (16 * 1024..=MAX_RECEIVE_LEN).contains(&data.len()) {
             if !self.tail.is_empty() {
                 self.chunks
@@ -36,8 +36,8 @@ impl Inbox {
                 self.tail = BytesMut::with_capacity(data.len().clamp(4096, MAX_RECEIVE_LEN));
             }
             let take = data.len().min(MAX_RECEIVE_LEN - self.tail.len());
-            // 32 包满批约 40–46 KiB。只在已有数据确实放不下时跳过
-            // 8、32 KiB 两档扩容，短读和慢读仍按实际到达量分配。
+            // A full batch of 32 packets is about 40–46 KiB. Skip smaller growth steps
+            // only when the current batch already needs more room.
             if cfg!(target_os = "linux") && self.tail.len() + take > self.tail.capacity() {
                 let target = (self.tail.capacity() * 4).min(MAX_RECEIVE_LEN);
                 self.tail.reserve(target - self.tail.len());

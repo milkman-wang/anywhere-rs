@@ -338,8 +338,8 @@ impl Shared {
             if let Some(chain) = certificates {
                 self.verify_peer(chain, dialer.clone(), name.to_owned());
             }
-            // read/write/timers 是同一 select! 的分支。热 socket 下不能等到
-            // Tokio 的整份协作预算耗尽才让写分支发 ACK 和 MAX_STREAM_DATA。
+            // Reads, writes and timers share a select loop. Give ACKs and MAX_STREAM_DATA
+            // a chance to run before a busy socket exhausts the cooperative budget.
             processed += count.max(1);
             if processed >= BATCH_SIZE {
                 processed = 0;
@@ -413,7 +413,7 @@ impl Shared {
                 let path = paths[0];
                 let end = offset + paths.len();
                 if let Err(error) = transport.send(path, &packets[offset..end]).await {
-                    // 本地地址消失时，写分支也可能先于读分支收到通知。
+                    // The writer may observe a lost local address before the reader.
                     #[cfg(target_os = "linux")]
                     if self.migrate_stranded(path, &error).await {
                         break;
@@ -473,9 +473,9 @@ impl Shared {
         dialer: Dialer,
         name: String,
     ) {
-        // 随机起点可能在本轮先写后读、下轮先读后写，让两个满批
-        // 共用一次 ACK。Linux 下先处理已到期的定时器和上批反馈。
-        // 读写各自仍会在一批后挂起，正常运行时所有分支都返回 Pending。
+        // Random polling may process two full batches before sending an ACK.
+        // On Linux, service expired timers and pending feedback first.
+        // Both I/O branches yield after each batch.
         #[cfg(target_os = "linux")]
         let outcome = tokio::select! {
             biased;

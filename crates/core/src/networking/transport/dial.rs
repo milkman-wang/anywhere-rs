@@ -168,7 +168,7 @@ impl Dialer {
         port: u16,
         resolution: DialResolution,
     ) -> Result<DialCandidates> {
-        // IpAddr 不能保存链路本地地址的接口编号，必须在普通地址解析前处理。
+        // Preserve the link-local scope before resolving to an IpAddr, which has no scope field.
         #[cfg(any(target_os = "linux", test))]
         if let Some((ip, zone)) = strip_brackets(host).rsplit_once('%')
             && let Ok(ip) = ip.parse::<std::net::Ipv6Addr>()
@@ -179,7 +179,7 @@ impl Dialer {
             let scope = scope.filter(|&id| id != 0).ok_or_else(|| {
                 AnywhereError::Dns(DnsError::ResolutionFailed {
                     host: Some(host.into()),
-                    detail: Some("无效的 IPv6 接口".into()),
+                    detail: Some("invalid IPv6 interface".into()),
                 })
             })?;
             let address = std::net::SocketAddrV6::new(ip, port, 0, scope);
@@ -264,7 +264,7 @@ pub(super) fn strip_brackets(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-// QUIC 重建路径和 DNS 的 UDP→TCP 回退都要沿用原来的接口。
+// Keep the scope across QUIC path changes and DNS fallback from UDP to TCP.
 pub(crate) fn socket_host(address: SocketAddr) -> String {
     #[cfg(any(target_os = "linux", test))]
     if let SocketAddr::V6(v6) = address

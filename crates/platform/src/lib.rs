@@ -38,7 +38,7 @@ enum Format {
     Vnet,
 }
 
-// 每个槽恰有一个写任务。批末发布，采样无需锁住输出队列。
+// One writer per slot publishes totals at batch boundaries without locking the queue.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct WriteStats {
@@ -335,7 +335,7 @@ impl TunDevice {
         self.request(Command::TcpBuffered).await
     }
 
-    /// 自设备启动以来各写任务成功提交的 TCP 卸载帧、载荷切片和载荷字节数。
+    /// TCP offload frames, payload slices and payload bytes submitted by each writer since startup.
     pub fn tcp_write_stats(&self) -> Vec<(u64, u64, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
         self.writes
@@ -564,7 +564,7 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
     use tokio::time::timeout;
 
-    // 用保留包边界的本地描述符验证读写、换代和关闭，不需要 TUN 权限或外部端口。
+    // A local datagram pair preserves packet boundaries across reconfiguration and shutdown.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raw_and_parallel_vnet_round_trip() {
         for (format, writers, prefix) in [(Format::Raw, 0, 0), (Format::Vnet, 2, 10)] {

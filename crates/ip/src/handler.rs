@@ -12,7 +12,7 @@ pub enum Verdict {
 pub trait Handler: Send + Sync + 'static {
     fn output(&self, packets: Vec<OutboundPacket>);
 
-    /// 同一 TCP 连接的批次总是携带相同的分片编号。
+    /// All batches of a TCP connection use the same shard.
     fn output_tcp(&self, _shard: usize, packets: Vec<OutboundPacket>) {
         self.output(packets);
     }

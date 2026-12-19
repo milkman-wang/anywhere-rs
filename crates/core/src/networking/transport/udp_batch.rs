@@ -14,8 +14,8 @@ thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-// 直接承载 QUIC 时，短暂移交 recvmmsg 暂存区，省去每包构造 Bytes。
-// 在同一次轮询内同步消费并归还，不能让慢读流持有整个批次。
+// Let the QUIC driver borrow recvmmsg storage without allocating Bytes per packet.
+// Return it within the same poll so slow readers cannot pin the batch.
 #[derive(Default)]
 pub(crate) struct RawBatch {
     storage: Vec<u8>,
@@ -76,8 +76,8 @@ pub(super) struct Offload {
 
 #[cfg(any(target_os = "linux", test))]
 impl Offload {
-    // 每次最多交付 limit 个原始数据报。跨批只保留未消费部分，按内核消息
-    // 存储，避免单收（含迁移候选路径）丢掉尾段或把它们交给另一条路径。
+    // Deliver at most limit original datagrams. Keep remaining segments by message
+    // so single receives and migration probes cannot lose or misroute a tail.
     pub fn drain(&mut self, limit: usize, output: &mut Vec<Bytes>) -> usize {
         let before = output.len();
         for _ in 0..limit.clamp(1, LIMIT) {
@@ -159,17 +159,17 @@ pub(super) fn receive(
             let multi = limit > 1 && diagnostics.receive_batch_error.is_none();
             let slots = if multi { limit } else { 1 };
             #[cfg(target_os = "linux")]
-            // 握手、探测或低速流通常只需要几个槽。只有批次确实装满
-            // 才扩容，满载时仍能一次接收 32 条完整 UDP 消息。
+            // Handshakes and probes need few slots. Grow only after a full batch,
+            // up to 32 complete UDP messages per receive.
             let slots = if offload.stats.gro {
-                // 按上一批每条消息的平均段数估算本批需要的槽数。
+                // Estimate slots from the previous batch’s mean segment count.
                 (slots / offload.group.max(1)).clamp(1, offload.batch_capacity.max(4))
             } else {
                 slots
             };
             let length = slots * DATAGRAM;
             if scratch.len() < length {
-                // 走 alloc_zeroed，允许分配器直接返回按需缺页的零页。
+                // Allow demand-zero pages through alloc_zeroed.
                 *scratch = vec![0; slots.next_power_of_two() * DATAGRAM];
             }
             #[cfg(target_os = "linux")]
@@ -283,7 +283,7 @@ pub(super) fn same_peer(source: SocketAddr, peer: SocketAddr) -> bool {
     }
 }
 
-// 仅合并已有的同路径批次，不为了凑齐分段而推迟 ACK 或改变 pacing。
+// Batch only packets already scheduled on this path. Never delay ACKs or pacing.
 #[cfg(any(target_os = "linux", test))]
 fn gso_size(packets: &[Bytes]) -> Option<u16> {
     let (tail, rest) = packets.split_last()?;
@@ -369,7 +369,7 @@ mod native {
 
     thread_local! {
         static SEND: RefCell<MultiHeaders<()>> = RefCell::new(MultiHeaders::preallocate(LIMIT, None));
-        // nix 复用 msg_namelen，IPv4 和 IPv6 必须分开，避免后者被截短。
+        // nix reuses msg_namelen. Separate address families to avoid truncating IPv6.
         #[cfg(target_os = "linux")]
         static RECV4: RefCell<MultiHeaders<SockaddrIn>> = RefCell::new(MultiHeaders::preallocate(LIMIT, None));
         #[cfg(target_os = "linux")]
@@ -519,8 +519,8 @@ mod native {
             for (entry, slot) in iov.iter_mut().zip(slots) {
                 entry[0] = IoSliceMut::new(slot);
             }
-            // nix 0.32 不恢复内核写回的 msg_controllen。无控制消息后长度为零，
-            // GRO 不能复用这种批头，否则下次同一槽会 MSG_CTRUNC。
+            // nix 0.32 leaves msg_controllen at zero after a message without ancillary data.
+            // Reusing that header with GRO would truncate the next control message.
             let mut headers = MultiHeaders::preallocate(count, Some(control));
             let received = recvmmsg(
                 fd,

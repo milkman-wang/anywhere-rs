@@ -472,8 +472,8 @@ impl Connection {
         self.receive_statistics
     }
 
-    /// 仅在诊断采样时遍历流。依次为连接窗口、最大流窗口、发送队列字节、
-    /// 尚未归还额度的接收字节（含空洞）。窗口是额度，不是已分配内存。
+    /// Walk streams only when sampling. Report connection and maximum stream windows,
+    /// queued send bytes and outstanding receive credit (including gaps).
     pub fn buffer_usage(&self) -> (u64, u64, usize, u64) {
         let mut largest = 0;
         let mut buffered = 0;

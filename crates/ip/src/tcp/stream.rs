@@ -127,7 +127,7 @@ impl TcpStream {
         Ok(())
     }
 
-    /// 仅用于能处理 OutboundPacket::tcp_offload 的输出端。成功时移走已排队的前缀。
+    /// Requires an output supporting OutboundPacket::tcp_offload. Removes the queued prefix on success.
     pub async fn send_offloaded(
         &self,
         data: &mut bytes::Bytes,

@@ -101,7 +101,7 @@ pub struct Transmit {
     pub path: Path,
 }
 
-/// 收包路径计数。packets_acked 只统计本端纳入恢复跟踪并首次被确认的发送包。
+/// Receive diagnostics. packets_acked counts tracked outgoing packets on first acknowledgment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReceiveStatistics {
     pub packets_acked: u64,

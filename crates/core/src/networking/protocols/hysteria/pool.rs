@@ -90,8 +90,8 @@ impl Route {
         !self.slots.is_empty()
     }
 
-    // TCP 流和 UDP 关联各持有一个 Session，建连中的请求持有 Slot。
-    // 先用空闲的热连接，只有并发才扩池。选中后整条流固定在同一连接。
+    // Streams and associations hold a Session. Pending requests hold a Slot.
+    // Reuse idle connections before expanding the pool. Each flow stays on one connection.
     fn select(&self) -> Option<&Slot> {
         let load = |slot: &Slot| {
             Arc::strong_count(slot) - 1

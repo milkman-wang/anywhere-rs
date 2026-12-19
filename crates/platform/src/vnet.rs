@@ -1,5 +1,5 @@
-//! Linux IFF_VNET_HDR，使用原生字节序的 10 字节 virtio_net_hdr。
-//! 优先发送 TCP 栈交出的共享数据块，普通包仍支持按头部合并。
+//! Linux IFF_VNET_HDR with a native-endian 10-byte virtio_net_hdr.
+//! Prefer shared TCP payloads and coalesce ordinary packets by header when possible.
 
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
@@ -42,7 +42,7 @@ pub(super) fn write(
 fn offload_header(offset: usize, payload: usize, mss: u16) -> [u8; LEN] {
     let ip = offset - TCP;
     let mut header = [0; LEN];
-    header[0] = 1; // VIRTIO_NET_HDR_F_NEEDS_CSUM，单段也需要完成校验和。
+    header[0] = 1; // VIRTIO_NET_HDR_F_NEEDS_CSUM applies even to one segment.
     if payload > usize::from(mss) {
         header[1] = if ip == 20 { 1 } else { 4 };
         header[4..6].copy_from_slice(&mss.to_ne_bytes());
@@ -53,8 +53,8 @@ fn offload_header(offset: usize, payload: usize, mss: u16) -> [u8; LEN] {
     header
 }
 
-// 每次 send_offloaded 的 PSH 来自代理交付边界。只合并本批已就绪的
-// 连续数据，保留组尾的推送语义。FIN、重传缺口和窗口变化都不可跨越。
+// PSH marks a delivery boundary. Combine only adjacent data ready in this batch,
+// preserving the final PSH. Stop at FIN, retransmission gaps or window changes.
 fn write_offloaded<'a>(
     (first, data, mss): (&'a [u8], &'a [u8], u16),
     rest: impl Iterator<Item = (&'a [u8], &'a [u8], u16)>,
@@ -62,7 +62,7 @@ fn write_offloaded<'a>(
 ) -> io::Result<(usize, usize)> {
     let offset = first.len();
     let ip = offset - TCP;
-    // 头部与最多七段载荷，保持在 Linux 的八个栈内 iovec 以内。
+    // Keep the header and up to seven payloads within Linux’s eight inline iovecs.
     let mut slices = [IoSlice::new(&[]); 8];
     let mut count = 1;
     slices[1] = IoSlice::new(data);
@@ -96,7 +96,10 @@ fn write_offloaded<'a>(
     }
     slices[0] = IoSlice::new(&header[..LEN + offset]);
     if write(&slices[..=count])? != LEN + offset + payload {
-        return Err(io::Error::new(io::ErrorKind::WriteZero, "TUN 帧写入不完整"));
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short TUN frame write",
+        ));
     }
     Ok((count, payload))
 }
@@ -113,7 +116,7 @@ fn update_lengths(packet: &mut [u8], ip: usize, length: usize) {
         packet[4..6].copy_from_slice(&tcp_len.to_be_bytes());
         &packet[8..40]
     };
-    // CHECKSUM_PARTIAL 要求写入未取反的 TCP 伪首部和。
+    // CHECKSUM_PARTIAL expects the non-complemented TCP pseudo-header sum.
     let seed = fold(addresses, u32::from(tcp_len) + 6);
     packet[ip + 16..ip + 18].copy_from_slice(&seed.to_be_bytes());
 }
@@ -172,7 +175,10 @@ fn write_frame<'a>(
         slices[1] = IoSlice::new(&first[offset..]);
     }
     if write(&slices[..=count])? != LEN + length {
-        return Err(io::Error::new(io::ErrorKind::WriteZero, "TUN 帧写入不完整"));
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short TUN frame write",
+        ));
     }
     Ok(count)
 }

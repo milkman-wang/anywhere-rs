@@ -21,17 +21,21 @@ use tokio::signal::unix::{SignalKind, signal};
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "用法：anywhere-tun (--direct | --proxy FILE) [--settings FILE] [--network FILE] [--routing FILE]
-    默认从标准输入接收双向 TUN 描述符，无 PI，收发原始 IP 包。
-    Linux --tun NAME 附加已有持久 TUN，接口、地址和路由由启动器配置。
-    Linux --fwmark VALUE 给所有出站 socket 设置 SO_MARK（十进制或 0x 十六进制）。
-    Linux --no-dns-intercept 关闭内置 DNS 和假 IP，原样转发 DNS。
-    Linux --stats-file PATH [--stats-interval SECONDS] 原子写入快照（默认每 5 秒及 SIGUSR1）。
-    Linux --check 仅检查配置并输出摘要，不打开 TUN 或网络。
-    Linux 可选 --vnet-hdr（要求 10 字节 virtio 头）和 --tun-writers 0..4（0 表示读写同任务）。
-    --proxy、--settings、--network 分别读取代理、隧道设置和网络上下文 JSON，--routing 读取 ARB1 或 ARB2。
-    启动前请配置路由并排除本进程的出站流量。
-    SIGHUP 重载，SIGINT 或 SIGTERM 退出，SIGUSR1 输出统计，SIGUSR2 刷新网络路径和 DNS 缓存。";
+const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings FILE] [--network FILE] [--routing FILE]
+    Read raw IP packets from a bidirectional TUN descriptor on standard input (no PI).
+    --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
+    Configure routes and exclude outbound sockets before starting.
+    Linux options:
+      --tun NAME                 Attach an existing persistent interface
+      --vnet-hdr                 Use 10-byte virtio headers and TCP offload
+      --tun-writers 0..4         Use separate writers (0 shares the reader task)
+      --fwmark VALUE             Mark outbound sockets (decimal or 0x hexadecimal)
+      --no-dns-intercept         Disable TUN DNS interception and synthetic addresses
+      --stats-file PATH          Replace the JSON snapshot periodically and on SIGUSR1
+      --stats-interval SECONDS   Snapshot interval (default 5)
+      --check                    Validate configuration without opening devices or sockets
+    SIGHUP reloads configuration, SIGUSR1 prints stats, SIGUSR2 refreshes paths and DNS.
+    SIGINT and SIGTERM stop the process.";
 
 #[derive(Clone, Default)]
 struct Files {
@@ -131,7 +135,7 @@ pub(super) fn main() -> io::Result<()> {
     } else {
         4
     };
-    // 单核绑核下避免工作线程间迁移，也只需一份线程本地的 UDP 批量读缓冲。
+    // On one CPU, avoid thread migration and keep a single thread-local UDP batch buffer.
     let mut runtime = if workers == 1 {
         tokio::runtime::Builder::new_current_thread()
     } else {
@@ -198,7 +202,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
                     let dest = path.clone();
                     let result = tokio::task::spawn_blocking(move || router::publish(&dest, &snapshot)).await?;
                     if let Err(error) = result {
-                        eprintln!("统计写入失败 {}: {error}", path.display());
+                        eprintln!("Cannot write stats to {}: {error}", path.display());
                     }
                 }
             }

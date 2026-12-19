@@ -1,4 +1,4 @@
-// Linux 的 getsockopt 返回值包含内核记账开销，是 setsockopt 请求值的两倍。
+// Linux includes accounting overhead in getsockopt and reports twice the requested size.
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use rustix::net::sockopt;
@@ -19,7 +19,7 @@ struct Buffers {
 static BUFFERS: LazyLock<Mutex<Buffers>> = LazyLock::new(Mutex::default);
 
 pub(super) fn configure(socket: &Socket) {
-    // 普通设置可能成功但被 rmem_max 截断。强制设置失败时保留普通设置。
+    // rmem_max may cap a successful request. Keep that setting if the override fails.
     let _ = socket.set_recv_buffer_size(RECEIVE);
     let mut receive = socket.recv_buffer_size().ok();
     let forced = receive.is_none_or(|size| size < 2 * RECEIVE)

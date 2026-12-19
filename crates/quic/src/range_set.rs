@@ -66,7 +66,7 @@ impl RangeSet {
     }
 
     pub(crate) fn insert_value(&mut self, value: u64) {
-        // 正常顺序收包时，去重表和 ACK 表都只需扩展最后一个区间。
+        // In-order packets extend the last range in both the duplicate and ACK sets.
         if let Some(last) = self.ranges.last_mut()
             && last.end == value
         {

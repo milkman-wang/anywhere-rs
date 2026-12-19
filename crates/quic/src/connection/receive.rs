@@ -848,8 +848,8 @@ mod tests {
             ));
             let id = c.open_stream(true).unwrap();
 
-            // 近似发送端启动，每 RTT 从 10 个 1200 字节包起翻倍，直至 300 Mbps。
-            // 每轮均分 60 批，更新额度要过一个完整 RTT 才能带回新数据。
+            // Model startup from ten 1200-byte packets, doubling each RTT up to 300 Mbps.
+            // Split each round into 60 batches. New credit takes a full RTT to arrive.
             let mut limits = [MIB; 60];
             let mut offset = 0;
             let mut now = 0;

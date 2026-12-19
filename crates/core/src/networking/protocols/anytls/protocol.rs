@@ -86,8 +86,8 @@ impl Frames {
         self.chunks.push_back(chunk);
     }
 
-    // 收齐一帧后才交付。PSH 是字节流，跨 TLS 记录时逐片交付；
-    // 控制消息仍需连续内容，只有它和跨界的 7 字节头才需要拼接。
+    // Deliver PSH content in slices across TLS records after framing.
+    // Only control payloads and split seven-byte headers need contiguous storage.
     pub fn next(&mut self) -> Option<(u8, u32, Bytes)> {
         if self.pending.is_none() {
             if self.available < HEADER {

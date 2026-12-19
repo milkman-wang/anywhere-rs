@@ -105,7 +105,7 @@ impl ReceiveBuffer {
     fn insert_pending(&mut self, offset: u64, data: &[u8]) {
         let mut start = offset;
         let mut remaining = data;
-        // 有缺口时，后续新数据通常仍按偏移递增。只在补洞或重叠时二分。
+        // After a gap, offsets usually still increase. Search only for overlaps or gap fills.
         let mut index = if self.pending.back().is_none_or(|last| last.end() <= start) {
             self.pending.len()
         } else {

@@ -15,19 +15,23 @@ use nix::sys::socket::{AddressFamily, SockFlag, SockType, setsockopt, socket, so
 use super::router;
 
 pub(super) fn attach(name: &str, vnet: bool) -> io::Result<OwnedFd> {
-    // TUNSETIFF 对不存在的名称会创建设备，先在当前网络命名空间查找。
-    if_nametoindex(name)
-        .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("找不到接口 {name}: {e}")))?;
+    // TUNSETIFF creates missing interfaces. Look up the name in this namespace first.
+    if_nametoindex(name).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot find interface {name}: {e}"),
+        )
+    })?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/net/tun")
-        .map_err(|e| io::Error::new(e.kind(), format!("打开 /dev/net/tun 失败: {e}")))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open /dev/net/tun: {e}")))?;
     configure(file.as_raw_fd(), name, vnet)?;
     Ok(file.into())
 }
 
-#[allow(unsafe_code, reason = "Linux TUN ioctl 没有对应的安全接口")]
+#[allow(unsafe_code, reason = "No safe API for these Linux TUN ioctls")]
 fn configure(fd: libc::c_int, name: &str, vnet: bool) -> io::Result<()> {
     let flags = libc::IFF_TUN | libc::IFF_NO_PI | if vnet { libc::IFF_VNET_HDR } else { 0 };
     let mut request = libc::ifreq {
@@ -42,17 +46,20 @@ fn configure(fd: libc::c_int, name: &str, vnet: bool) -> io::Result<()> {
     let check = |rc, op| {
         if rc == -1 {
             let e = io::Error::last_os_error();
-            Err(io::Error::new(e.kind(), format!("{name}: {op} 失败: {e}")))
+            Err(io::Error::new(
+                e.kind(),
+                format!("{name}: {op} failed: {e}"),
+            ))
         } else {
             Ok(())
         }
     };
-    // SAFETY: fd 是刚打开的 tun 文件。内核同步读写完整 ifreq，名称已限长并以 NUL 结尾。
-    // VNETHDRSZ 读取 int 指针，OFFLOAD 直接取整型位掩码，内核不保留指针。
+    // SAFETY: The kernel synchronously accesses a full ifreq with a bounded, NUL-terminated name.
+    // VNETHDRSZ takes an int pointer and OFFLOAD a mask by value. Neither pointer escapes.
     unsafe {
         check(
             libc::ioctl(fd, libc::TUNSETIFF, &mut request),
-            "TUNSETIFF（需要空闲的 TUN 接口）",
+            "TUNSETIFF (requires an idle TUN interface)",
         )?;
         if vnet {
             let size: libc::c_int = 10;
@@ -66,7 +73,7 @@ fn configure(fd: libc::c_int, name: &str, vnet: bool) -> io::Result<()> {
                 "TUNSETOFFLOAD(CSUM/TSO4/TSO6)",
             )?;
         } else {
-            // 持久设备可能沿用上次的卸载设置，裸 IP 模式没有部分校验和元数据。
+            // A persistent interface may retain offloads. Raw IP cannot carry partial checksums.
             check(libc::ioctl(fd, libc::TUNSETOFFLOAD, 0), "TUNSETOFFLOAD(0)")?;
         }
     }
@@ -80,7 +87,7 @@ impl RouterPlatform {
     pub fn new(mark: Option<u32>) -> io::Result<Self> {
         let platform = Self(mark);
         if mark.is_some() {
-            // 在接管 TUN 前验证权限，避免首个拨号错误只出现在内部流日志里。
+            // Report missing privileges before taking over the interface.
             let probe = socket(
                 AddressFamily::Inet,
                 SockType::Datagram,
@@ -97,7 +104,7 @@ impl Platform for RouterPlatform {
     fn protect(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
         if let Some(mark) = self.0 {
             setsockopt(&fd, sockopt::Mark, &mark).map_err(|e| {
-                eprintln!("设置 SO_MARK={mark:#x} 失败，请检查 CAP_NET_ADMIN: {e}");
+                eprintln!("Cannot set SO_MARK={mark:#x}, check CAP_NET_ADMIN: {e}");
                 io::Error::from(e)
             })?;
         }
@@ -112,7 +119,7 @@ impl Platform for RouterPlatform {
         if self.0.is_none() {
             return SystemPlatform.resolve(host, resolution);
         }
-        // libc 的 getaddrinfo 不提供 socket 钩子。只读系统配置，查询走带标记的 IP 上游。
+        // getaddrinfo has no socket hook. Use the system files and send marked DNS requests.
         Box::pin(async move {
             let (local, servers) = tokio::task::spawn_blocking(|| {
                 (
@@ -128,7 +135,7 @@ impl Platform for RouterPlatform {
             }
             let servers = router::nameservers(&servers.map_err(|e| dns_error(host, e))?);
             if servers.is_empty() {
-                return Err(dns_error(host, "/etc/resolv.conf 缺少可用的 nameserver").into());
+                return Err(dns_error(host, "no usable nameserver in /etc/resolv.conf").into());
             }
             let policy = DnsPolicy::new(servers.into_iter().map(DnsUpstream::Udp));
             DnsResolver::with_policy(Dialer::new(*self), policy)

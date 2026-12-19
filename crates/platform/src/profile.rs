@@ -243,7 +243,7 @@ mod tests {
             _: &'a str,
             _: DialResolution,
         ) -> BoxFuture<'a, anywhere_core::Result<Vec<IpAddr>>> {
-            panic!("数字上游不应触发系统解析")
+            panic!("numeric upstream must bypass system resolution")
         }
     }
 

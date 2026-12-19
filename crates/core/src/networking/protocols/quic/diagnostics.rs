@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{Owner, QuicConnection};
 
-// 只在建连和 SIGUSR1 时访问。快照不在表锁内获取会话锁或读取 procfs。
+// Accessed at connection setup and sampling. Release the table lock before reading sessions or procfs.
 static CONNECTIONS: Mutex<Vec<(u64, Weak<Owner>)>> = Mutex::new(Vec::new());
 
 pub(super) fn register(connection: &QuicConnection) {
@@ -110,8 +110,8 @@ pub fn connection_snapshots() -> Vec<Value> {
     snapshots
 }
 
-// /proc/net/udp{,6} 的 tx_queue:rx_queue 为十六进制，inode 和 drops 为十进制。
-// 同一源端口可能对应多个对端，不能只按端口关联。
+// In /proc/net/udp{,6}, queue sizes are hexadecimal but inode and drops are decimal.
+// Multiple peers may share a local port. Match by inode.
 fn udp_queue(line: &str) -> Option<(u64, (u64, u64))> {
     let mut fields = line.split_ascii_whitespace();
     let (_, rx) = fields.nth(4)?.split_once(':')?;

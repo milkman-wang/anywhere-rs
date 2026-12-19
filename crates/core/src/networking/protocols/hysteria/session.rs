@@ -36,7 +36,7 @@ pub(super) struct Inner {
 #[derive(Clone)]
 pub(in crate::networking::protocols) struct Session(pub(super) Arc<Inner>);
 
-// 请求头通告下载速率。响应头只约束客户端上传，0 表示服务端不限速。
+// Requests advertise download speed. Responses limit upload, with zero meaning unlimited.
 fn brutal_upload(client: u64, server: &str) -> Option<u64> {
     if server.eq_ignore_ascii_case("auto") || client == 0 {
         return None;
@@ -67,8 +67,8 @@ fn linux_tuning(tuning: &mut QuicTuning, buffers: Option<&str>) {
         settings.max_connection_window = 3 * MIB;
         settings.max_stream_send_buffer_size = 2 * MIB as usize;
     } else {
-        // 消费超过 1/4 窗口才更新。12 MiB 还剩约 9 MiB，覆盖
-        // 300 Mbps × 200 ms 的 7.5 MB 和批读延迟。每连接留两流额度。
+        // Credit updates follow consumption of a quarter window. The remaining 9 MiB covers
+        // 7.5 MB at 300 Mbps and 200 ms plus batching delays. Allow two such streams.
         settings.max_stream_window = 12 * MIB;
         settings.max_connection_window = 24 * MIB;
     }
@@ -333,7 +333,7 @@ struct EarlyStream {
 impl EarlyStream {
     fn new(transport: AnyByteTransport, deadline: Instant) -> Self {
         let reader = transport.clone();
-        // 保存正在解析的响应，取消一次 receive 不会丢掉已消费的半个变长字段。
+        // Keep partial response fields across cancelled receive calls.
         let response = Box::pin(async move {
             tokio::time::timeout_at(deadline, confirm(reader))
                 .await
@@ -492,7 +492,7 @@ mod tests {
         server.send(Bytes::from_static(&[0, 0x40])).await.unwrap();
         tokio::select! {
             biased;
-            _ = stream.receive_raw() => panic!("响应尚未完整"),
+            _ = stream.receive_raw() => panic!("response is incomplete"),
             _ = std::future::ready(()) => {}
         }
         server

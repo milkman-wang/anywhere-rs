@@ -57,7 +57,7 @@ struct State {
 #[derive(Debug)]
 pub struct UdpTransport {
     endpoint: String,
-    // 仅未连接的 socket 需要在每次收发时指定对端。
+    // Only unconnected sockets require an explicit peer on each send and receive.
     destination: Option<SocketAddr>,
     state: Box<Mutex<State>>,
     cancellation: Arc<Cancellation>,
@@ -320,8 +320,8 @@ impl UdpTransport {
                     ready.map_err(|error| self.fail(TransportOperation::Receive, &error))?
                 }
             };
-            // Linux 可单独上报 EPOLLERR。普通收包只认 READABLE，错误队列
-            // 要单独读取，直到 EAGAIN 让 Tokio 只清除 ERROR 就绪位。
+            // EPOLLERR can arrive alone. Drain the error queue independently to EAGAIN
+            // so Tokio clears only error readiness and preserves readable data.
             #[cfg(target_os = "linux")]
             if ready.is_error()
                 && let Some(peer) = self.destination
@@ -366,7 +366,7 @@ impl UdpTransport {
             };
             match received {
                 Ok(true) => return Ok(()),
-                // 整批来源不符时不能向上返回空包，也不能清除 Tokio 可读状态。
+                // Keep reading after a batch of wrong peers without clearing readiness.
                 Ok(false) => tokio::task::yield_now().await,
                 Err(err)
                     if matches!(
@@ -467,8 +467,8 @@ struct QueuedError {
     ignore: bool,
 }
 
-// msg_name 是原始目的地。控制消息中的 ICMP 发送者可能是路由器，
-// 即使在回环上也没有原始目的端口，不能用于对端匹配。
+// msg_name is the original destination. The ICMP sender may be a router
+// and lacks the original port even on loopback.
 #[cfg(target_os = "linux")]
 fn queued_error(socket: &UdpSocket, peer: SocketAddr) -> io::Result<QueuedError> {
     use nix::libc;
@@ -516,15 +516,15 @@ fn protected_socket(dialer: &Dialer, peer: SocketAddr) -> io::Result<Socket> {
 fn bind_quic(dialer: &Dialer, socket: &Socket, peer: SocketAddr) -> io::Result<SocketAddr> {
     use nix::sys::socket::{setsockopt, sockopt};
 
-    // 探路 socket 不收发数据。保留 protect、不可达时切换候选地址和
-    // 具体的本地 IP，供路径登记及 QUIC 迁移使用。数据 socket 从不 connect。
+    // Probe the route to select a local IP and allow address fallback before migration.
+    // Protect both sockets and leave the data socket unconnected.
     let route = protected_socket(dialer, peer)?;
     route.connect(&peer.into())?;
     let route = std::net::UdpSocket::from(route);
     let mut bind = route.local_addr()?;
     bind.set_port(0);
     socket.bind(&bind.into())?;
-    // 未连接 UDP 默认不报告远端端口不可达。保留 ECONNREFUSED 快速失败。
+    // Keep fast ECONNREFUSED reporting on unconnected UDP sockets.
     if peer.is_ipv4() {
         setsockopt(socket, sockopt::Ipv4RecvErr, &true)?;
     } else {
@@ -732,11 +732,11 @@ mod tests {
                     assert_eq!(source, local);
                     assert_eq!(&buf[..n], expected);
                 }
-                // 单收时先读到一个错源包，必须继续等真正的对端。
+                // Skip a wrong peer before receiving the expected datagram.
                 other.send_to(b"wrong", local).await.unwrap();
                 peer.send_to(b"ok", local).await.unwrap();
                 assert_eq!(client.receive().await.unwrap(), &b"ok"[..]);
-                // 整批错源后还有可读数据，不应误清 readiness 或交付空批。
+                // A batch of wrong peers must not clear readiness for subsequent packets.
                 for _ in 0..2 {
                     other.send_to(b"bad", local).await.unwrap();
                 }
@@ -823,7 +823,7 @@ mod tests {
                     } else {
                         assert!(tx["gsoError"].is_number());
                     }
-                    // 先复用无 cmsg 的槽，下一次才发送 GSO。旧内核则逐包发送。
+                    // Reuse a slot without ancillary data before GSO. Older kernels send individually.
                     peer.send(b"plain").await.unwrap();
                     let mut out = Vec::new();
                     client.receive_batch(32, &mut out).await.unwrap();
@@ -910,7 +910,7 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 let ready = socket.ready(Interest::READABLE | Interest::ERROR).await.unwrap();
                 assert!(ready.is_error() && !ready.is_readable());
-                // 清空 SO_ERROR，确保只能从 MSG_ERRQUEUE 取得拒绝原因。
+                // Clear SO_ERROR so only MSG_ERRQUEUE can supply the refusal.
                 let refused = Errno::CONNREFUSED.raw_os_error();
                 assert_eq!(socket.take_error().unwrap().unwrap().raw_os_error(), Some(refused));
                 for _ in 0..2 {

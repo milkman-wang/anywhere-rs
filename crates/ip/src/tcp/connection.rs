@@ -622,7 +622,7 @@ impl State {
             self.failure = error;
         }
         self.ended = true;
-        // 正常关闭时仍可能有待重传的数据，由 purge 或 Drop 归还增长预算。
+        // Normal close can leave unacknowledged data. Purge or Drop returns its growth budget.
         if error.is_some() {
             self.admission = Admission::Rejected;
             self.core.received.clear();

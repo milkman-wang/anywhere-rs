@@ -133,8 +133,8 @@ impl ReceiveState {
         }
     }
 
-    // 响应的可变头和后续数据块采用相同的载荷格式。每次只交出一段，
-    // 长度和标签留在切片之外，不为拼接相邻明文而移动数据。
+    // Response headers and data share the payload format. Return one plaintext slice
+    // without its length and tag to avoid copying adjacent records.
     fn next(&mut self, keys: &Keys) -> Result<Option<Bytes>> {
         while self.buffer.len() >= self.needed(keys) {
             let needed = self.needed(keys);

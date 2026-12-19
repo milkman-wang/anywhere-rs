@@ -312,7 +312,7 @@ impl ControlBlock {
         count
     }
 
-    // 卸载块仍按有效载荷字节扣减发送额度，确认前与输出队列共享明文。
+    // Charge shared offload buffers by payload length until acknowledged.
     pub(crate) fn write_offloaded(&mut self, data: &mut bytes::Bytes, limit: usize) -> usize {
         let count = limit.min(data.len()).min(self.fillable());
         if count == 0 {
@@ -1407,7 +1407,7 @@ impl ControlBlock {
             return false;
         };
         let room = window.saturating_sub(head.sequence.wrapping_sub(self.acknowledged)) as usize;
-        // 不让大块等待整个窗口。窗口不足一段时沿用原有的坚持计时器。
+        // Avoid waiting for the entire window. Keep the persist timer for sub-MSS windows.
         self.split_first_unsent(room / mss * mss)
     }
 
@@ -1489,7 +1489,7 @@ impl ControlBlock {
         let Some(mut segment) = self.unacked.pop_front() else {
             return false;
         };
-        // 快速重传只补发一个 MSS，剩余数据仍在等待确认。
+        // Fast retransmit sends one MSS. The remaining data is still outstanding.
         if let Some(mss) = segment.offload_mss()
             && segment.len() > mss
         {
@@ -1667,7 +1667,7 @@ mod tests {
 
     #[test]
     fn ipv6_mss_without_option_and_with_small_peer_limit() {
-        // 沿用保守的小段回退；带选项时遵守对端的实际路径上限。
+        // Keep the conservative fallback and account for options in the path limit.
         for (v6, offered, expected) in [
             (true, 0, 536),
             (true, 1220, 1220),

@@ -18,8 +18,8 @@ pub trait ByteTransport: Send + Sync + 'static {
 
     fn receive(&self) -> impl Future<Output = Result<Option<Bytes>>> + Send;
 
-    /// 向未完成的记录追加一次读取。needed 是本记录所需总长，reserve 是为跨界记录预留的尾部空间，直通流为 0。
-    /// 分层传输可以返回任意大小的块，裸 TCP 可直接填充尚未共享的尾部。
+    /// Append one read. needed is the full record length, reserve the tail allowance (zero for raw data).
+    /// Layered transports may return any chunk size. TCP can fill the unshared tail directly.
     fn receive_buffered(
         &self,
         buffer: &mut BytesMut,

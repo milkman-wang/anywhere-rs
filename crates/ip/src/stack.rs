@@ -139,7 +139,7 @@ impl Stack {
         self.input_decoded(packets.into_iter().map(decode));
     }
 
-    /// 大块按序 TCP 载荷可共享底层读缓冲，其他包的处理顺序与 input_batch 相同。
+    /// Large in-order TCP payloads can share storage. Ordering matches input_batch.
     pub fn input_owned_batch(
         &self,
         data: bytes::Bytes,
@@ -158,8 +158,8 @@ impl Stack {
         let Some(generation) = self.shared.live_generation() else {
             return;
         };
-        // 设备每批至多 32 个包。混合 TCP 批也放在栈上，按流首次出现的
-        // 顺序投递，同流内保持原顺序。遇到非 TCP 或更长的调用仍用通用分组。
+        // Keep up to 32 TCP packets on the stack. Dispatch flows in first-seen order
+        // and preserve packet order within each flow. Use general grouping for other batches.
         let mut tcp = arrayvec::ArrayVec::<InboundSegment<'_>, INPUT_BATCH_LIMIT>::new();
         let mut batch = InboundBatch::default();
         for packet in packets.by_ref() {
@@ -290,7 +290,7 @@ impl Stack {
             .count()
     }
 
-    /// 当前 TCP 发送缓冲已占用的有效载荷字节数，包含正在填充的预留空间。
+    /// Payload bytes in TCP send buffers, including reserved space being filled.
     pub fn tcp_buffered_bytes(&self) -> usize {
         self.shared
             .connections()

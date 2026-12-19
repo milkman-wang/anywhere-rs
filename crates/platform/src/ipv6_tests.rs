@@ -1,4 +1,4 @@
-// 用保留包边界的本地描述符模拟 TUN。校验和独立按网络字节序计算。
+// Simulate TUN with local datagrams and verify checksums independently in network byte order.
 use std::net::Ipv6Addr;
 
 use anywhere_core::networking::dns::{TYPE_A, build_query};
@@ -144,7 +144,7 @@ async fn strict_global_ipv6_proxy_forwards_dns_and_tcpv6_gso() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
 
-    // 明文 SS 回环节点，直接核对目标地址头与载荷。内层和外层分别使用 IPv6。
+    // Inspect destination headers and payload at a plaintext Shadowsocks peer over IPv6.
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let udp = UdpSocket::bind(addr).await.unwrap();
@@ -258,7 +258,7 @@ async fn ipv6_quic_initial_reaches_the_configured_peer() {
     tokio::pin!(dial);
     let mut buf = [0; 4096];
     tokio::select! {
-        result = &mut dial => panic!("握手提前结束: {result:?}"),
+        result = &mut dial => panic!("handshake completed early: {result:?}"),
         received = timeout(Duration::from_secs(3), peer.recv_from(&mut buf)) => {
             let (len,local) = received.unwrap().unwrap();
             assert!(len >= 1200 && buf[0] & 0xc0 == 0xc0);

@@ -25,7 +25,7 @@ impl ThroughputTest {
         destination: std::net::SocketAddr,
         config: &crate::TunnelConfig,
     ) -> bool {
-        // 关闭 Linux DNS 拦截后，测速保留地址的 53 端口也交给节点。
+        // With interception disabled, forward port 53 even at the reserved test address.
         Self::serves(destination.ip())
             && !(cfg!(target_os = "linux") && destination.port() == 53 && config.dns.is_none())
     }

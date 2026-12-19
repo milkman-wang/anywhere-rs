@@ -41,7 +41,7 @@ impl ProxyClient {
         }
     }
 
-    /// 仅用于同时启动上行和下行的转发器。HY2 拒绝和超时由首次读取返回。
+    /// For concurrent readers and writers only. The first read reports HY2 refusal or timeout.
     pub fn with_hysteria_fast_open(mut self) -> Self {
         self.hysteria_fast_open = true;
         self

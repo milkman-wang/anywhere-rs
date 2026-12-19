@@ -206,7 +206,7 @@ impl Ingress {
             match self.protection.open(&header, &mut body)? {
                 None => {}
                 Some(CONTENT_APPLICATION_DATA) => {
-                    // Vision 可能在此记录结束时切到直通，不能预先解密下一段。
+                    // Vision can switch to direct copy here. Do not decrypt the next bytes speculatively.
                     if !body.is_empty() {
                         return Ok(Progress::Data(body.freeze()));
                     }
@@ -393,7 +393,7 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
             if !cfg!(target_os = "linux") {
                 return self.transport.receive().await;
             }
-            // Vision 直通时每个字节都是合法边界。短读也直接交出前缀，继续用空闲尾部。
+            // In direct mode any byte is a valid boundary. Keep the unused tail after short reads.
             if !self
                 .transport
                 .receive_buffered(&mut ingress.buffer, 1, 0)
@@ -478,8 +478,8 @@ impl<T: ByteTransport> ByteTransport for TlsRecordConnection<T> {
                 Progress::Closed => return Ok(None),
                 Progress::NeedMore(needed) => needed,
             };
-            // 128 KiB 能容纳六条满长记录并为跨界记录留足空间。
-            // 读满时恰好落在常规 AEAD 记录边界，避免为第七条再短读一次。
+            // 128 KiB fits six full records with room to finish a split record.
+            // Align full reads with AEAD boundaries to avoid a short read for the seventh.
             let reserve =
                 MAX_RECEIVE_LEN - 6 * (MAX_RECORD_PLAINTEXT + ingress.protection.overhead());
             if !self

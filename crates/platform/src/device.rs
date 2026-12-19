@@ -85,17 +85,20 @@ impl Ingress {
                     ));
                 }
                 Ok(Ok(len)) if len <= self.prefix => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "TUN 帧过短"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "short TUN frame",
+                    ));
                 }
                 Ok(Ok(len)) => {
-                    // 只接受普通包和 TCP GSO。UDP 分段帧不能作为一个数据报投递。
+                    // Accept plain packets and TCP GSO only. A UDP superpacket is not a single datagram.
                     if self.prefix != 0
                         && (self.buffer[offset] & !3 != 0
                             || !matches!(self.buffer[offset + 1], 0 | 1 | 4))
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "不支持的 virtio 头，请检查 TUN 格式和卸载选项",
+                            "unsupported virtio header, check TUN format and offload settings",
                         ));
                     }
                     shared |= self.prefix != 0 && len >= 32 * 1024;
@@ -133,7 +136,10 @@ pub(super) fn write_batch(
         match guard.try_io(|fd| match format {
             Format::Raw => {
                 if write(fd.get_ref(), packet.as_bytes())? != packet.len() {
-                    return Err(io::Error::new(io::ErrorKind::WriteZero, "TUN 包写入不完整"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short TUN packet write",
+                    ));
                 }
                 Ok((1, 0))
             }

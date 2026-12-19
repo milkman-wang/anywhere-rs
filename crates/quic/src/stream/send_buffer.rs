@@ -57,7 +57,7 @@ impl SendBuffer {
 
     pub(crate) fn append(&mut self, bytes: &[u8]) {
         debug_assert!(self.fin_offset.is_none());
-        // 首次写入大小不固定，按二次幂扩容，避免刚好填满发送额度时再次扩容。
+        // Grow geometrically so a small first write does not force a resize at the credit limit.
         let needed = self.storage.len() + bytes.len();
         if needed > self.storage.capacity() {
             self.storage
@@ -133,7 +133,7 @@ impl SendBuffer {
         if start + length <= left.len() {
             return Cow::Borrowed(&left[start..start + length]);
         }
-        // 只有跨环尾的单帧需要拼接。确认数据时无需搬移其余在途字节。
+        // Only frames crossing the ring boundary need a copy. ACKs never move outstanding bytes.
         Cow::Owned([&left[start..], &right[..start + length - left.len()]].concat())
     }
 

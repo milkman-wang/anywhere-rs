@@ -21,7 +21,7 @@ pub(crate) struct AckTracker {
     is_immediate_ack_required: bool,
     is_timer_cancelled: bool,
     largest_ack_eliciting_received: Option<u64>,
-    // (携带 ACK 的本地包号，对端确认后可以删除的接收区间上界，不含上界)
+    // (ACK packet number, exclusive upper bound on ranges retired when acknowledged)
     sent_acks: VecDeque<(u64, u64)>,
 }
 
@@ -104,7 +104,7 @@ impl AckTracker {
             self.largest_received = Some(packet_number);
             self.largest_received_at = now;
         } else {
-            // 旧 ACK 没有覆盖后到的补洞包。收到旧 ACK 的确认也必须保留它。
+            // An older ACK cannot cover packets that filled gaps after it was sent.
             for (_, cutoff) in &mut self.sent_acks {
                 *cutoff = (*cutoff).min(packet_number);
             }
@@ -149,7 +149,7 @@ impl AckTracker {
         if !self.requires_ack(delay, now) {
             return None;
         }
-        // 清理历史时保留已收到的最大包号，最后一个区间总能直接写成首段。
+        // Keep the largest packet number so the final range can start the next ACK.
         let (first, ranges) = self.received.ranges().split_last()?;
         let mut frame = AckFrame {
             largest_acknowledged: first.end - 1,

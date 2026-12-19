@@ -73,7 +73,7 @@ pub(crate) struct AckFrame {
 }
 
 impl AckFrame {
-    // 两个 32 包批次即使交替丢包也能完整描述。64 对最长 varint 仍能放入 1200 字节包。
+    // Even with alternating losses in two 32-packet batches, 64 ranges fit in 1200 bytes.
     pub(crate) const MAX_RANGES: usize = 64;
 
     pub(crate) fn ranges(&self) -> impl Iterator<Item = RangeInclusive<u64>> + '_ {

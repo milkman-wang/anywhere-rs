@@ -30,7 +30,7 @@ impl Options {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{option} 参数无效或重复"),
+                format!("{option} is invalid or repeated"),
             )
         };
         let mut value = || args.next().filter(|s| !s.is_empty()).ok_or_else(invalid);
@@ -86,10 +86,10 @@ impl Options {
         if self.stats_interval.is_some() && self.stats_file.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--stats-interval 需要 --stats-file",
+                "--stats-interval requires --stats-file",
             ));
         }
-        // Passwall 的节点 JSON 与快照可能都被命名为 anywhere.json。
+        // Passwall may use anywhere.json for either a node or a snapshot.
         if let Some(stats) = &self.stats_file {
             let existing = stats.canonicalize().ok();
             for input in [
@@ -108,7 +108,10 @@ impl Options {
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("--stats-file 不能覆盖配置文件 {}", input.display()),
+                        format!(
+                            "--stats-file cannot overwrite configuration file {}",
+                            input.display()
+                        ),
                     ));
                 }
             }
@@ -117,7 +120,7 @@ impl Options {
     }
 
     pub fn configure(&self, mut config: TunnelConfig) -> TunnelConfig {
-        // 此处的 TCP 对端在局域网内。增长预算不包括各连接的基线窗口。
+        // The TCP peer is on the LAN. The growth budget excludes baseline windows.
         config.stack.max_send_buffer = 512 * 1024;
         config.stack.max_window = config.stack.max_window.min(512 * 1024);
         config.stack.buffer_growth_budget = 32 * 1024 * 1024;

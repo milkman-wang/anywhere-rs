@@ -297,8 +297,8 @@ impl TcpTransport {
     pub async fn receive_at_most(&self, limit: usize) -> Result<Option<Bytes>> {
         let cap = limit.clamp(1, MAX_RECEIVE_LEN);
         if cfg!(target_os = "linux") {
-            // 一次读取完成探测和取数，WouldBlock 时继续使用同一分配。
-            // 60 KiB 可在常规 MSS 下装入一个 GSO 帧。
+            // Probe and read in one call, reusing the allocation on WouldBlock.
+            // 60 KiB fits in one GSO frame at typical MSS values.
             let capacity = cap.min(60 * 1024);
             let mut buffer = BytesMut::with_capacity(capacity);
             return self
@@ -329,7 +329,7 @@ impl TcpTransport {
         }
         let stream = self.active()?;
         let mut deferred = false;
-        // Linux 路由器直接读取当前可用数据，避免在每次短读时创建和注册定时器。
+        // Read available data on Linux without registering a timer for each short read.
         if !cfg!(target_os = "linux") {
             let now = Instant::now();
             let available = rustix::io::ioctl_fionread(&*stream).map_or(0, |count| count as usize);
@@ -568,13 +568,13 @@ fn open(dialer: &Dialer, address: SocketAddr) -> io::Result<(TcpStream, bool)> {
     Ok((TcpStream::from_std(socket.into())?, connected))
 }
 
-// 每次允许跨记录读取时，在末尾留下能补完最后一条记录的空间。
-// 进入这段预留区后只读到当前边界。已交给 TCP 重传队列的前缀始终不动。
+// Leave room to finish a partial record after reading across boundaries.
+// In that tail, stop at the current boundary. Earlier slices may still be queued for retransmission.
 #[cfg(any(target_os = "linux", test))]
 fn record_read_limit(buffer: &mut BytesMut, needed: usize, reserve: usize) -> usize {
     debug_assert!(buffer.len() < needed && needed <= reserve.max(1));
-    // SS2022 对端可发满 16 位长度的记录。为它保留额外 64 KiB，
-    // 否则每读约 64 KiB 就会为跨界记录单独做一次很短的 recv。
+    // SS2022 permits full 16-bit lengths. Reserve another 64 KiB to avoid
+    // a short read for a split record after almost every full read.
     let capacity = if reserve == 0 {
         60 * 1024
     } else if reserve > DENSE_READ {
@@ -587,7 +587,7 @@ fn record_read_limit(buffer: &mut BytesMut, needed: usize, reserve: usize) -> us
             *buffer = BytesMut::with_capacity(capacity);
         }
     } else if buffer.capacity() < needed {
-        // 握手交接时的尾部可能来自小缓冲。
+        // A handshake can leave a tail in a smaller allocation.
         buffer.reserve(capacity - buffer.len());
     }
     (needed.max(buffer.capacity().saturating_sub(reserve)) - buffer.len()).min(MAX_RECEIVE_LEN)
@@ -683,7 +683,7 @@ mod tests {
     use bytes::Buf;
     use std::collections::VecDeque;
 
-    // 按真实长度头和载荷边界模拟短读，同时保留尚未确认的旧切片。
+    // Simulate short reads at record boundaries while retaining unacknowledged slices.
     #[test]
     fn fragmented_records_never_move_a_live_prefix() {
         for (reserve, header, sizes) in [

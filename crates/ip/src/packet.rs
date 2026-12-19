@@ -47,7 +47,7 @@ impl OutboundPacket {
         }
     }
 
-    /// 只在显式启用 TCP 卸载时返回。头部含部分校验和，最后一个值是分段大小。
+    /// Only available with TCP offload. The header carries a partial checksum and the last value is the MSS.
     pub fn tcp_offload(&self) -> Option<(&[u8], &[u8], u16)> {
         match &self.0 {
             Storage::Tcp(frame) => {

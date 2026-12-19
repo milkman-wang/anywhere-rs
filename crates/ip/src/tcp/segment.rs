@@ -229,7 +229,7 @@ pub(crate) fn buffer(capacity: usize) -> Arc<[u8]> {
     allocate(HEADROOM + capacity)
 }
 
-// 仅复用同一连接已确认的常规 MTU 缓冲。仍被输出队列持有的包不能改写。
+// Reuse only acknowledged buffers of this connection that the output queue has released.
 #[derive(Debug, Default)]
 pub(crate) struct Buffers(Vec<Arc<[u8]>>);
 
