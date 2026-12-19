@@ -336,7 +336,7 @@ impl UdpPlane {
             destination: packet.destination(),
         };
         let destination = flow.destination;
-        if ThroughputTest::serves(destination.ip()) {
+        if ThroughputTest::intercepts(destination, &config) {
             if let Some(entry) = self.flows.get(&flow) {
                 entry.push(data, &self.relay);
             } else if output.throughput_test.is_armed() && self.make_room(&config) {
@@ -819,7 +819,7 @@ async fn forward(
         let mut batch = Vec::new();
         loop {
             if let Some(socket) = direct {
-                let room = output.room().await;
+                let room = output.room(0).await;
                 if room == 0 {
                     return FlowState::Cancelled;
                 }

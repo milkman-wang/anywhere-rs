@@ -32,7 +32,46 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub fn start(dialer: Dialer, config: TunnelConfig) -> io::Result<(Self, PacketReceiver)> {
-        let output = Output::new(config.output_capacity);
+        let tunnel = Self::build(dialer, config, 1, false)?;
+        let receiver = PacketReceiver(tunnel.output.clone(), 0);
+        Ok((tunnel, receiver))
+    }
+
+    pub fn start_parallel(
+        dialer: Dialer,
+        config: TunnelConfig,
+        writers: usize,
+    ) -> io::Result<(Self, Vec<PacketReceiver>)> {
+        Self::start_with_offload(dialer, config, writers, false)
+    }
+
+    /// 启用卸载时，接收端必须处理 OutboundPacket::tcp_offload。
+    pub fn start_with_offload(
+        dialer: Dialer,
+        config: TunnelConfig,
+        writers: usize,
+        tcp_offload: bool,
+    ) -> io::Result<(Self, Vec<PacketReceiver>)> {
+        if !(1..=16).contains(&writers) || writers > config.output_capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "无效的 TUN 写队列数",
+            ));
+        }
+        let tunnel = Self::build(dialer, config, writers, tcp_offload)?;
+        let receivers = (0..writers)
+            .map(|index| PacketReceiver(tunnel.output.clone(), index))
+            .collect();
+        Ok((tunnel, receivers))
+    }
+
+    fn build(
+        dialer: Dialer,
+        config: TunnelConfig,
+        writers: usize,
+        tcp_offload: bool,
+    ) -> io::Result<Self> {
+        let output = Output::new(config.output_capacity, writers, tcp_offload);
         let mut tunnel = Self {
             dialer,
             output: output.clone(),
@@ -45,7 +84,7 @@ impl Tunnel {
             .metrics
             .set_default_server(config.router.default_proxy_id());
         tunnel.run = Some(Run::start(tunnel.dialer.clone(), config, output.clone())?);
-        Ok((tunnel, PacketReceiver(output)))
+        Ok(tunnel)
     }
 
     fn adopt_synthetic_pool(&mut self, mut config: TunnelConfig) -> TunnelConfig {
@@ -68,6 +107,17 @@ impl Tunnel {
         }
     }
 
+    /// ranges 指定同一读缓冲中去掉设备前缀后的 IP 包范围。
+    pub fn input_owned_batch(
+        &self,
+        data: Vec<u8>,
+        ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    ) {
+        if let Some(run) = &self.run {
+            run.stack.input_owned_batch(data.into(), ranges);
+        }
+    }
+
     pub fn input_batch<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) {
         if let Some(run) = &self.run {
             run.stack.input_batch(packets);
@@ -81,6 +131,12 @@ impl Tunnel {
                 .map_or(0, |run| run.stack.active_connection_count()),
             self.output.backlog(),
         )
+    }
+
+    pub fn tcp_buffered_bytes(&self) -> usize {
+        self.run
+            .as_ref()
+            .map_or(0, |run| run.stack.tcp_buffered_bytes())
     }
 
     pub fn reset_stats(&self) {
@@ -221,7 +277,9 @@ struct Run {
 impl Run {
     fn start(dialer: Dialer, config: TunnelConfig, output: Arc<Output>) -> io::Result<Self> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
-        if config.output_capacity == 0 || config.udp_buffer_budget > Semaphore::MAX_PERMITS {
+        if config.output_capacity < output.writer_count()
+            || config.udp_buffer_budget > Semaphore::MAX_PERMITS
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid tunnel capacity",
@@ -296,6 +354,14 @@ impl Handler for Ingress {
 
     fn output(&self, packets: Vec<OutboundPacket>) {
         self.relay.output.push(packets);
+    }
+
+    fn output_tcp(&self, shard: usize, packets: Vec<OutboundPacket>) {
+        self.relay.output.push_to(shard, packets);
+    }
+
+    fn output_tcp_packet(&self, shard: usize, packet: OutboundPacket) {
+        self.relay.output.push_to(shard, [packet]);
     }
 
     fn accept(&self, connection: PendingConnection) {

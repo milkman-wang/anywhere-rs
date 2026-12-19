@@ -1,8 +1,6 @@
-use std::ops::Range;
+use std::{borrow::Cow, collections::VecDeque, ops::Range};
 
 use crate::range_set::RangeSet;
-
-const COMPACTION_THRESHOLD: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Segment {
@@ -19,8 +17,7 @@ impl Segment {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SendBuffer {
-    storage: Vec<u8>,
-    storage_start: usize,
+    storage: VecDeque<u8>,
     base_offset: u64,
     sent_offset: u64,
     acknowledged: RangeSet,
@@ -41,7 +38,7 @@ impl SendBuffer {
     }
 
     pub(crate) fn buffered_bytes(&self) -> usize {
-        self.storage.len() - self.storage_start
+        self.storage.len()
     }
 
     pub(crate) fn has_fin(&self) -> bool {
@@ -60,7 +57,13 @@ impl SendBuffer {
 
     pub(crate) fn append(&mut self, bytes: &[u8]) {
         debug_assert!(self.fin_offset.is_none());
-        self.storage.extend_from_slice(bytes);
+        // 首次写入大小不固定，按二次幂扩容，避免刚好填满发送额度时再次扩容。
+        let needed = self.storage.len() + bytes.len();
+        if needed > self.storage.capacity() {
+            self.storage
+                .reserve_exact(needed.next_power_of_two() - self.storage.len());
+        }
+        self.storage.extend(bytes.iter().copied());
     }
 
     pub(crate) fn mark_fin(&mut self) {
@@ -119,10 +122,19 @@ impl SendBuffer {
         Some((first.start..end, is_followed))
     }
 
-    pub(crate) fn bytes(&self, offset: u64, length: usize) -> &[u8] {
+    pub(crate) fn bytes(&self, offset: u64, length: usize) -> Cow<'_, [u8]> {
         debug_assert!(offset >= self.base_offset && offset + length as u64 <= self.end_offset());
-        let start = self.storage_start + (offset - self.base_offset) as usize;
-        &self.storage[start..start + length]
+        let start = (offset - self.base_offset) as usize;
+        let (left, right) = self.storage.as_slices();
+        if start >= left.len() {
+            let start = start - left.len();
+            return Cow::Borrowed(&right[start..start + length]);
+        }
+        if start + length <= left.len() {
+            return Cow::Borrowed(&left[start..start + length]);
+        }
+        // 只有跨环尾的单帧需要拼接。确认数据时无需搬移其余在途字节。
+        Cow::Owned([&left[start..], &right[..start + length - left.len()]].concat())
     }
 
     pub(crate) fn mark_sent(&mut self, segment: Segment) {
@@ -160,14 +172,9 @@ impl SendBuffer {
         if prefix == self.base_offset {
             return;
         }
-        self.storage_start += (prefix - self.base_offset) as usize;
+        self.storage.drain(..(prefix - self.base_offset) as usize);
         self.base_offset = prefix;
         self.acknowledged.remove_below(prefix);
-        if self.storage_start > COMPACTION_THRESHOLD && self.storage_start * 2 >= self.storage.len()
-        {
-            self.storage.drain(..self.storage_start);
-            self.storage_start = 0;
-        }
     }
 
     pub(crate) fn mark_lost(&mut self, offset: u64, length: usize, fin: bool) {
@@ -187,10 +194,56 @@ impl SendBuffer {
     }
 
     pub(crate) fn discard_all(&mut self) {
-        self.storage = Vec::new();
-        self.storage_start = 0;
+        self.storage = VecDeque::new();
         self.base_offset = self.sent_offset;
         self.lost.clear();
         self.is_fin_lost = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_retransmission_and_out_of_order_ack() {
+        let mut send = SendBuffer::default();
+        send.append(b"abcdefgh");
+        send.mark_sent(send.next_segment().unwrap());
+        send.mark_acknowledged(4, 2, false);
+        assert_eq!(send.buffered_bytes(), 8);
+        send.mark_acknowledged(0, 4, false);
+        send.append(b"ijklmn");
+        send.mark_fin();
+        send.mark_sent(send.next_segment().unwrap());
+        send.mark_lost(6, 8, true);
+        let lost = send.next_segment().unwrap();
+        assert_eq!((lost.offset, lost.length, lost.fin), (6, 8, true));
+        assert_eq!(&*send.bytes(6, 8), b"ghijklmn");
+        assert_eq!(&*send.bytes(9, 3), b"jkl");
+        send.mark_sent(lost);
+        send.mark_acknowledged(6, 8, true);
+        assert!(send.is_all_acknowledged());
+    }
+
+    #[test]
+    fn sustained_upload_reuses_the_same_capacity() {
+        let mut send = SendBuffer::default();
+        let limit = 4 * 1024 * 1024;
+        let chunk = vec![42; 60000];
+        send.append(b"header");
+        for _ in 0..512 {
+            let room = limit - send.buffered_bytes();
+            send.append(&chunk[..room.min(chunk.len())]);
+            let next = send.next_segment().unwrap();
+            send.mark_sent(next);
+            if send.buffered_bytes() == limit {
+                send.mark_acknowledged(send.base_offset, 48000, false);
+            }
+            assert!(send.storage.capacity() <= limit);
+        }
+        assert!(send.base_offset > 4 * limit as u64);
+        send.discard_all();
+        assert_eq!(send.storage.capacity(), 0);
     }
 }

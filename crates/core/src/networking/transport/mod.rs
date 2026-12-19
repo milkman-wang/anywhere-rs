@@ -7,11 +7,18 @@ mod metrics;
 mod path_ledger;
 mod tcp_transport;
 mod udp_batch;
+pub(crate) use udp_batch::RawBatch;
+#[cfg(target_os = "linux")]
+mod udp_buffers;
 mod udp_transport;
+
+#[cfg(target_os = "linux")]
+pub use udp_buffers::udp_buffer_stats;
 
 pub use backlog::{note_backlog, set_backlog_hook};
 pub use byte_transport::{AnyByteTransport, BoxFuture, ByteTransport};
 pub use datagram_transport::DatagramTransport;
+pub(crate) use dial::socket_host;
 pub use dial::{DialResolution, Dialer, Platform, SystemPlatform};
 pub use metrics::{
     ConnectionAttempt, ConnectionMetrics, ConnectionSnapshot, TrafficByteCounts, TrafficCounts,

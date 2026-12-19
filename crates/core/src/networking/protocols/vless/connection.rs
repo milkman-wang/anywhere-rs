@@ -15,7 +15,7 @@ fn violation(detail: &str) -> Error {
 #[derive(Default)]
 struct Response {
     header_received: bool,
-    buffer: BytesMut,
+    buffer: Bytes,
 }
 
 impl Response {
@@ -35,7 +35,7 @@ impl Response {
             self.header_received = true;
         }
         if !udp {
-            return Ok((!self.buffer.is_empty()).then(|| self.buffer.split().freeze()));
+            return Ok((!self.buffer.is_empty()).then(|| std::mem::take(&mut self.buffer)));
         }
         let Some(header) = self.buffer.first_chunk::<2>() else {
             return Ok(None);
@@ -45,7 +45,7 @@ impl Response {
             return Ok(None);
         }
         self.buffer.advance(2);
-        Ok(Some(self.buffer.split_to(length).freeze()))
+        Ok(Some(self.buffer.split_to(length)))
     }
 }
 
@@ -112,7 +112,13 @@ impl<T: ByteTransport> ProxyConnection for VlessConnection<T> {
             if !self.udp && response.header_received {
                 return Ok(Some(chunk));
             }
-            response.buffer.extend_from_slice(&chunk);
+            if response.buffer.is_empty() {
+                response.buffer = chunk;
+            } else {
+                let mut buffer = BytesMut::from(std::mem::take(&mut response.buffer));
+                buffer.extend_from_slice(&chunk);
+                response.buffer = buffer.freeze();
+            }
         }
     }
 

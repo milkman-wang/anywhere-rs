@@ -221,3 +221,81 @@ impl Platform for Resolvers {
         Box::pin(async move { Platform::ech_config_list(&set.ech, server_name).await })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anywhere_core::networking::dns::TYPE_A;
+    use anywhere_core::networking::transport::{TcpTransport, UdpSourcePort, UdpTransport};
+    use rustix::net::{SocketType, sockopt::socket_type};
+    use std::sync::Mutex;
+
+    struct Deny(Arc<Mutex<Vec<SocketType>>>);
+
+    impl Platform for Deny {
+        fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+            self.0.lock().unwrap().push(socket_type(socket).unwrap());
+            Err(rustix::io::Errno::PERM.into())
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: DialResolution,
+        ) -> BoxFuture<'a, anywhere_core::Result<Vec<IpAddr>>> {
+            panic!("数字上游不应触发系统解析")
+        }
+    }
+
+    #[tokio::test]
+    async fn protection_failure_stops_tcp_udp_shared_and_dns_before_io() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let profile = TunnelProfile::from_json(None, "", "", &[]).unwrap();
+        let (dialer, handle) = profile.tunnel_dialer(Deny(calls.clone()));
+        let purpose = DialResolution::Proxies;
+        for ip in ["127.0.0.1", "[::1]"] {
+            assert!(
+                TcpTransport::connect(&dialer, ip, 443, purpose)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                UdpTransport::connect(&dialer, ip, 443, purpose)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                UdpTransport::connect_with_source_port(
+                    &dialer,
+                    ip,
+                    443,
+                    purpose,
+                    &UdpSourcePort::default()
+                )
+                .await
+                .is_err()
+            );
+            for server in ["udp://[::1]", "dot://[::1]", "https://[::1]/dns-query"] {
+                let server: DnsUpstream = server.parse().unwrap();
+                assert!(
+                    server
+                        .query(&handle.base, "example.org", TYPE_A)
+                        .await
+                        .is_err()
+                );
+            }
+            use SocketType as S;
+            assert_eq!(
+                std::mem::take(&mut *calls.lock().unwrap()),
+                [
+                    S::STREAM,
+                    S::DGRAM,
+                    S::DGRAM,
+                    S::DGRAM,
+                    S::STREAM,
+                    S::STREAM
+                ]
+            );
+        }
+    }
+}

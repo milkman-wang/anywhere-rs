@@ -296,6 +296,26 @@ impl TcpTransport {
 
     pub async fn receive_at_most(&self, limit: usize) -> Result<Option<Bytes>> {
         let cap = limit.clamp(1, MAX_RECEIVE_LEN);
+        if cfg!(target_os = "linux") {
+            // 一次读取完成探测和取数，WouldBlock 时继续使用同一分配。
+            // 60 KiB 可在常规 MSS 下装入一个 GSO 帧。
+            let capacity = cap.min(60 * 1024);
+            let mut buffer = BytesMut::with_capacity(capacity);
+            return self
+                .read_with(|stream| {
+                    let count = stream.try_read_buf(&mut (&mut buffer).limit(capacity))?;
+                    if count == capacity {
+                        super::note_backlog();
+                    }
+                    let data = if count < capacity / 4 {
+                        Bytes::copy_from_slice(&buffer)
+                    } else {
+                        std::mem::take(&mut buffer).freeze()
+                    };
+                    Ok((count, data))
+                })
+                .await;
+        }
         self.read_with(|stream| read_chunk(stream, cap)).await
     }
 
@@ -309,17 +329,20 @@ impl TcpTransport {
         }
         let stream = self.active()?;
         let mut deferred = false;
-        let now = Instant::now();
-        let available = rustix::io::ioctl_fionread(&*stream).map_or(0, |count| count as usize);
-        if !(available >= DENSE_READ || (available > 0 && !reader.bursting(now)))
-            && let Some(delay) = reader.deferral(now, || self.handshake_rtt)
-        {
-            tokio::select! {
-                biased;
-                () = self.cancellation.cancelled() => return Err(self.latched()),
-                () = coalescing_delay(delay) => {}
+        // Linux 路由器直接读取当前可用数据，避免在每次短读时创建和注册定时器。
+        if !cfg!(target_os = "linux") {
+            let now = Instant::now();
+            let available = rustix::io::ioctl_fionread(&*stream).map_or(0, |count| count as usize);
+            if !(available >= DENSE_READ || (available > 0 && !reader.bursting(now)))
+                && let Some(delay) = reader.deferral(now, || self.handshake_rtt)
+            {
+                tokio::select! {
+                    biased;
+                    () = self.cancellation.cancelled() => return Err(self.latched()),
+                    () = coalescing_delay(delay) => {}
+                }
+                deferred = true;
             }
-            deferred = true;
         }
         loop {
             match read(&stream) {
@@ -328,7 +351,9 @@ impl TcpTransport {
                     return Ok(None);
                 }
                 Ok((count, value)) => {
-                    reader.read(count, deferred);
+                    if !cfg!(target_os = "linux") {
+                        reader.read(count, deferred);
+                    }
                     let attempt = self.lock().attempt.take();
                     if let Some(attempt) = attempt {
                         attempt.note_server_response();
@@ -355,7 +380,7 @@ impl TcpTransport {
 }
 
 async fn coalescing_delay(delay: Duration) {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(target_os = "android")]
     if let Ok(timer) = burst_timer(delay)
         && timer.readable().await.is_ok()
     {
@@ -364,7 +389,7 @@ async fn coalescing_delay(delay: Duration) {
     tokio::time::sleep(delay).await;
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(target_os = "android")]
 #[allow(
     deprecated,
     reason = "Private OwnedFd remains fixed until the timer registration is dropped"
@@ -543,6 +568,31 @@ fn open(dialer: &Dialer, address: SocketAddr) -> io::Result<(TcpStream, bool)> {
     Ok((TcpStream::from_std(socket.into())?, connected))
 }
 
+// 每次允许跨记录读取时，在末尾留下能补完最后一条记录的空间。
+// 进入这段预留区后只读到当前边界。已交给 TCP 重传队列的前缀始终不动。
+#[cfg(any(target_os = "linux", test))]
+fn record_read_limit(buffer: &mut BytesMut, needed: usize, reserve: usize) -> usize {
+    debug_assert!(buffer.len() < needed && needed <= reserve.max(1));
+    // SS2022 对端可发满 16 位长度的记录。为它保留额外 64 KiB，
+    // 否则每读约 64 KiB 就会为跨界记录单独做一次很短的 recv。
+    let capacity = if reserve == 0 {
+        60 * 1024
+    } else if reserve > DENSE_READ {
+        MAX_RECEIVE_LEN + DENSE_READ
+    } else {
+        MAX_RECEIVE_LEN
+    };
+    if buffer.is_empty() && buffer.capacity() < reserve + 16 * 1024 {
+        if !buffer.try_reclaim(capacity) {
+            *buffer = BytesMut::with_capacity(capacity);
+        }
+    } else if buffer.capacity() < needed {
+        // 握手交接时的尾部可能来自小缓冲。
+        buffer.reserve(capacity - buffer.len());
+    }
+    (needed.max(buffer.capacity().saturating_sub(reserve)) - buffer.len()).min(MAX_RECEIVE_LEN)
+}
+
 impl ByteTransport for TcpTransport {
     fn is_ready(&self) -> bool {
         let state = self.lock();
@@ -581,6 +631,25 @@ impl ByteTransport for TcpTransport {
         self.receive_at_most(MAX_RECEIVE_LEN).await
     }
 
+    #[cfg(target_os = "linux")]
+    async fn receive_buffered(
+        &self,
+        buffer: &mut BytesMut,
+        needed: usize,
+        reserve: usize,
+    ) -> Result<bool> {
+        let limit = record_read_limit(buffer, needed, reserve);
+        self.read_with(|stream| {
+            let count = stream.try_read_buf(&mut (&mut *buffer).limit(limit))?;
+            if count == limit && limit >= DENSE_READ {
+                super::note_backlog();
+            }
+            Ok((count, ()))
+        })
+        .await
+        .map(|read| read.is_some())
+    }
+
     fn send_now(&self, data: &[u8]) -> bool {
         let Ok(_turn) = self.send_turn.try_lock() else {
             return false;
@@ -600,5 +669,51 @@ impl ByteTransport for TcpTransport {
         };
         drop(dropped);
         self.cancellation.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Buf;
+    use std::collections::VecDeque;
+
+    // 按真实长度头和载荷边界模拟短读，同时保留尚未确认的旧切片。
+    #[test]
+    fn fragmented_records_never_move_a_live_prefix() {
+        for (reserve, header, sizes) in [
+            (65569, 0, &[18, 32784, 18, 65551, 18, 1516, 18, 16][..]),
+            (
+                MAX_RECEIVE_LEN - 6 * 16406,
+                5,
+                &[16406, 16645, 151, 16406][..],
+            ),
+        ] {
+            let mut buffer = BytesMut::new();
+            let mut held = VecDeque::new();
+            let mut fills = [1, 17000, 300, 131072, 32768].into_iter().cycle();
+            for &size in sizes.iter().cycle().take(512) {
+                while buffer.len() < size {
+                    let start = buffer.as_ptr();
+                    let had_prefix = !buffer.is_empty();
+                    let needed = if buffer.len() < header { header } else { size };
+                    let limit = record_read_limit(&mut buffer, needed, reserve);
+                    assert!(limit > 0 && buffer.len() + limit <= buffer.capacity());
+                    buffer.resize(buffer.len() + limit.min(fills.next().unwrap()), 13);
+                    if had_prefix {
+                        assert_eq!(start, buffer.as_ptr());
+                    }
+                }
+                if size == 18 {
+                    buffer.advance(size);
+                } else {
+                    held.push_back(buffer.split_to(size).freeze());
+                    if held.len() > 16 {
+                        let prefix = held.pop_front().unwrap();
+                        assert!(prefix.iter().all(|&b| b == 13));
+                    }
+                }
+            }
+        }
     }
 }

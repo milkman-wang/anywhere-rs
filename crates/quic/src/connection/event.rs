@@ -100,3 +100,16 @@ pub struct Transmit {
     pub len: usize,
     pub path: Path,
 }
+
+/// 收包路径计数。packets_acked 只统计本端纳入恢复跟踪并首次被确认的发送包。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveStatistics {
+    pub packets_acked: u64,
+    pub ack_frames_sent: u64,
+    pub ack_ranges_sent: u64,
+    pub ack_ranges_evicted: u64,
+    pub reordered_packets: u64,
+    pub out_of_order_stream_frames: u64,
+    pub data_blocked: u64,
+    pub stream_data_blocked: u64,
+}

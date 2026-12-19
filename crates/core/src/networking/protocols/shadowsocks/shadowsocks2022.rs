@@ -1,6 +1,6 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 
 use super::aead::{ChunkCipher, MAX_PAYLOAD_LEN};
 use super::cipher::ShadowsocksCipher;
@@ -18,7 +18,6 @@ pub(super) const HEADER_TYPE_CLIENT: u8 = 0;
 pub(super) const HEADER_TYPE_SERVER: u8 = 1;
 pub(super) const MAX_PADDING_LEN: usize = 900;
 pub(super) const MAX_TIMESTAMP_DIFF: u64 = 30;
-const COMPACT_THRESHOLD: usize = 4096;
 
 pub(super) fn is_fresh(epoch: u64) -> bool {
     unix_time().abs_diff(epoch) <= MAX_TIMESTAMP_DIFF
@@ -121,59 +120,50 @@ impl SendState {
 #[derive(Debug, Default)]
 struct ReceiveState {
     cipher: Option<ChunkCipher>,
-    buffer: Vec<u8>,
-    head: usize,
-    response_header_parsed: bool,
-    pending_variable_header_len: Option<usize>,
+    buffer: BytesMut,
     pending_payload_len: Option<usize>,
 }
 
 impl ReceiveState {
-    fn available(&self) -> usize {
-        self.buffer.len() - self.head
+    fn needed(&self, keys: &Keys) -> usize {
+        if self.cipher.is_none() {
+            2 * keys.cipher.key_len() + 11 + TAG_LEN
+        } else {
+            self.pending_payload_len.unwrap_or(2) + TAG_LEN
+        }
     }
 
-    fn process(&mut self, keys: &Keys, data: &[u8]) -> Result<Bytes> {
-        self.buffer.extend_from_slice(data);
-        let mut output = Vec::with_capacity(self.available());
-
-        let complete = match self.pending_variable_header_len {
-            Some(length) => self.parse_variable_header(length, &mut output)?,
-            None if self.response_header_parsed => true,
-            None => self.parse_response_header(keys, &mut output)?,
-        };
-        if complete {
-            self.open_chunks(&mut output)?;
+    // 响应的可变头和后续数据块采用相同的载荷格式。每次只交出一段，
+    // 长度和标签留在切片之外，不为拼接相邻明文而移动数据。
+    fn next(&mut self, keys: &Keys) -> Result<Option<Bytes>> {
+        while self.buffer.len() >= self.needed(keys) {
+            let needed = self.needed(keys);
+            let Some(opener) = self.cipher.as_mut() else {
+                let mut record = self.buffer.split_to(needed);
+                self.parse_response_header(keys, &mut record)?;
+                continue;
+            };
+            if let Some(length) = self.pending_payload_len.take() {
+                let mut record = self.buffer.split_to(needed);
+                opener.open_in_place(&mut record)?;
+                if length != 0 {
+                    record.truncate(length);
+                    return Ok(Some(record.freeze()));
+                }
+            } else {
+                self.pending_payload_len = Some(opener.open_length(&self.buffer[..needed])?);
+                self.buffer.advance(needed);
+            }
         }
-
-        if self.head > COMPACT_THRESHOLD {
-            self.buffer.drain(..self.head);
-            self.head = 0;
-        } else if self.head > 0 && self.available() == 0 {
-            self.buffer.clear();
-            self.head = 0;
-        }
-        Ok(Bytes::from(output))
+        Ok(None)
     }
 
-    fn parse_response_header(&mut self, keys: &Keys, output: &mut Vec<u8>) -> Result<bool> {
+    fn parse_response_header(&mut self, keys: &Keys, record: &mut [u8]) -> Result<()> {
         let key_len = keys.cipher.key_len();
-        let fixed_header_len = 1 + 8 + key_len + 2;
-        let sealed_len = fixed_header_len + TAG_LEN;
-        if self.available() < key_len + sealed_len {
-            return Ok(false);
-        }
-
-        let salt = &self.buffer[self.head..self.head + key_len];
+        let (salt, header) = record.split_at_mut(key_len);
         let session_key = derive_session_key(keys.psk(), salt, key_len);
         let mut opener = ChunkCipher::new(keys.cipher, &session_key)?;
-        self.head += key_len;
-
-        let mut header = Vec::with_capacity(fixed_header_len);
-        opener.open_append(&self.buffer[self.head..self.head + sealed_len], &mut header)?;
-        self.head += sealed_len;
-        self.cipher = Some(opener);
-
+        opener.open_in_place(header)?;
         if header[0] != HEADER_TYPE_SERVER {
             return Err(cipher_error(CipherError::MalformedHeader));
         }
@@ -190,51 +180,8 @@ impl ReceiveState {
             header[9 + key_len],
             header[10 + key_len],
         ]));
-        self.parse_variable_header(variable_header_len, output)
-    }
-
-    fn parse_variable_header(&mut self, length: usize, output: &mut Vec<u8>) -> Result<bool> {
-        let sealed_len = length + TAG_LEN;
-        if self.available() < sealed_len {
-            self.pending_variable_header_len = Some(length);
-            return Ok(false);
-        }
-        let opener = self
-            .cipher
-            .as_mut()
-            .ok_or_else(|| cipher_error(CipherError::DecryptionFailed))?;
-        opener.open_append(&self.buffer[self.head..self.head + sealed_len], output)?;
-        self.head += sealed_len;
-        self.pending_variable_header_len = None;
-        self.response_header_parsed = true;
-        Ok(true)
-    }
-
-    fn open_chunks(&mut self, output: &mut Vec<u8>) -> Result<()> {
-        let Some(opener) = self.cipher.as_mut() else {
-            return Ok(());
-        };
-        loop {
-            let remaining = &self.buffer[self.head..];
-            let payload_len = match self.pending_payload_len {
-                Some(length) => length,
-                None => {
-                    let Some(sealed) = remaining.get(..2 + TAG_LEN) else {
-                        break;
-                    };
-                    let length = opener.open_length(sealed)?;
-                    self.head += sealed.len();
-                    self.pending_payload_len = Some(length);
-                    length
-                }
-            };
-            let Some(sealed) = self.buffer[self.head..].get(..payload_len + TAG_LEN) else {
-                break;
-            };
-            opener.open_append(sealed, output)?;
-            self.head += sealed.len();
-            self.pending_payload_len = None;
-        }
+        self.cipher = Some(opener);
+        self.pending_payload_len = Some(variable_header_len);
         Ok(())
     }
 }
@@ -245,7 +192,7 @@ pub struct Shadowsocks2022Connection<T> {
     keys: Keys,
     send_turn: tokio::sync::Mutex<()>,
     send_state: Mutex<SendState>,
-    receive_state: Mutex<ReceiveState>,
+    receive_state: tokio::sync::Mutex<ReceiveState>,
 }
 
 impl<T: ByteTransport> Shadowsocks2022Connection<T> {
@@ -273,7 +220,7 @@ impl<T: ByteTransport> Shadowsocks2022Connection<T> {
                 address_header: Some(address_header),
                 cipher: None,
             }),
-            receive_state: Mutex::default(),
+            receive_state: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -294,25 +241,82 @@ impl<T: ByteTransport> ProxyConnection for Shadowsocks2022Connection<T> {
     }
 
     async fn receive_raw(&self) -> Result<Option<Bytes>> {
+        let mut state = self.receive_state.lock().await;
         loop {
-            let Some(data) = self.transport.receive().await? else {
-                return Ok(None);
-            };
-            if data.is_empty() {
-                return Ok(None);
-            }
-            let plaintext = self
-                .receive_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .process(&self.keys, &data)?;
-            if !plaintext.is_empty() {
+            if let Some(plaintext) = state.next(&self.keys)? {
                 return Ok(Some(plaintext));
+            }
+            let needed = state.needed(&self.keys);
+            if !self
+                .transport
+                .receive_buffered(
+                    &mut state.buffer,
+                    needed,
+                    u16::MAX as usize + TAG_LEN + 2 + TAG_LEN,
+                )
+                .await?
+            {
+                return Ok(None);
             }
         }
     }
 
     fn cancel(&self) {
         self.transport.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_response_and_multiple_authenticated_chunks() {
+        let keys = Keys {
+            cipher: ShadowsocksCipher::Blake3Aes128Gcm,
+            psk_list: vec![vec![3; 16]],
+            psk_hashes: vec![],
+            request_salt: OnceLock::from(vec![4; 16]),
+        };
+        let salt = [5; 16];
+        let key = derive_session_key(keys.psk(), &salt, 16);
+        let mut cipher = ChunkCipher::new(keys.cipher, &key).unwrap();
+        let mut wire = salt.to_vec();
+        let mut header = vec![HEADER_TYPE_SERVER];
+        header.extend_from_slice(&unix_time().to_be_bytes());
+        header.extend_from_slice(&[4; 16]);
+        header.extend_from_slice(&3u16.to_be_bytes());
+        cipher.seal_append(&header, &mut wire).unwrap();
+        cipher.seal_append(b"abc", &mut wire).unwrap();
+        cipher
+            .seal_chunks(&[b"defghijklmnop"], 5, &mut wire)
+            .unwrap();
+        for chunk_size in [1, 7, 18, 31, 64, wire.len()] {
+            let mut reader = ReceiveState::default();
+            let mut result = Vec::new();
+            for data in wire.chunks(chunk_size) {
+                reader.buffer.extend_from_slice(data);
+                while let Some(chunk) = reader.next(&keys).unwrap() {
+                    result.extend_from_slice(&chunk);
+                }
+            }
+            assert_eq!(result, b"abcdefghijklmnop");
+        }
+        let mut reader = ReceiveState {
+            buffer: BytesMut::from(&wire[..]),
+            ..Default::default()
+        };
+        let base = reader.buffer.as_ptr();
+        let first = reader.next(&keys).unwrap().unwrap();
+        let second = reader.next(&keys).unwrap().unwrap();
+        assert_eq!(first.as_ptr(), base.wrapping_add(59));
+        assert_eq!(
+            second.as_ptr(),
+            base.wrapping_add(59 + 3 + TAG_LEN + 2 + TAG_LEN)
+        );
+        *reader.buffer.last_mut().unwrap() ^= 1;
+        assert_eq!(reader.next(&keys).unwrap().unwrap(), &b"ijklm"[..]);
+        assert!(reader.next(&keys).is_err());
+        assert_eq!(first, &b"abc"[..]);
     }
 }

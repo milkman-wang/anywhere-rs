@@ -54,7 +54,7 @@ pub(super) fn crumble_initial_crypto(
     let mut deferred = None;
     if frames.len() < crumbling::MAX_FRAME_COUNT
         && let CrumbledFrame::Crypto { offset, length } = frames[0]
-        && let Some(name) = crumbling::find_server_name(space.crypto_send.bytes(offset, length))
+        && let Some(name) = crumbling::find_server_name(&space.crypto_send.bytes(offset, length))
         && name.len() > 1
     {
         if is_followed {

@@ -147,9 +147,12 @@ impl Drop for Counted<'_> {
 
 impl Relay {
     pub fn new(dialer: Dialer, config: TunnelConfig, output: Arc<Output>) -> Self {
+        let client = ProxyClient::new(dialer.clone());
+        #[cfg(target_os = "linux")]
+        let client = client.with_hysteria_fast_open();
         Self {
             revalidate: tokio::sync::Notify::new(),
-            client: ProxyClient::new(dialer.clone()),
+            client,
             dialer,
             direct: Arc::new(ProxyConfiguration::new("Direct", "", 0, Outbound::Direct)),
             config: RwLock::new(Arc::new(config)),
@@ -370,7 +373,7 @@ impl Relay {
         {
             return Admission::Reset;
         }
-        if !ThroughputTest::serves(ip) && self.rejects(&config, ip) {
+        if !ThroughputTest::intercepts(destination, &config) && self.rejects(&config, ip) {
             let flow = Flow {
                 command: ProxyEndpointCommand::Tcp,
                 source,
@@ -409,7 +412,8 @@ impl Relay {
     pub fn accept(&self, pending: PendingConnection) -> Option<(TcpStream, Target)> {
         let destination = pending.destination();
         let ip = destination.ip();
-        if ThroughputTest::serves(ip) {
+        let config = self.config();
+        if ThroughputTest::intercepts(destination, &config) {
             if !self.output.throughput_test.is_armed() {
                 pending.reject(true);
                 return None;
@@ -417,7 +421,6 @@ impl Relay {
             let stream = pending.accept()?;
             return Some((stream, Target::pinned(THROUGHPUT_TEST_HOST, Route::Direct)));
         }
-        let config = self.config();
         let target = self.target(&config, ip);
         match &target.action {
             Action::Reject(rule_set) => {
@@ -824,16 +827,16 @@ impl Relay {
         let upload = async {
             loop {
                 let data = if !seed.is_empty() {
-                    std::mem::take(&mut seed)
+                    Bytes::from(std::mem::take(&mut seed))
                 } else {
-                    match stream.receive().await {
+                    match stream.receive_bytes().await {
                         Ok(Some(data)) => data,
                         Ok(None) => return remote.shutdown_write(),
                         Err(_) => return false,
                     }
                 };
                 let len = data.len();
-                if let Err(error) = remote.send(data.into()).await {
+                if let Err(error) = remote.send(data).await {
                     self.report_failure(LogScope::TCP, "Send failed", &endpoint, &error, meter);
                     return false;
                 }
@@ -843,7 +846,9 @@ impl Relay {
             }
         };
         let download = async {
-            if let Connection::Tcp(socket) = &remote {
+            if !self.output.tcp_offload
+                && let Connection::Tcp(socket) = &remote
+            {
                 return self.fill_download(socket, stream, &endpoint, meter).await;
             }
             loop {
@@ -864,14 +869,25 @@ impl Relay {
                         return false;
                     }
                 };
-                let mut remaining = &data[..];
+                let mut remaining = data;
                 while !remaining.is_empty() {
-                    let room = self.output.room().await;
-                    let size = remaining.len().min(room.saturating_mul(536));
-                    if size == 0 || stream.send(&remaining[..size]).await.is_err() {
+                    let room = self.output.room(stream.output_shard()).await;
+                    let limit = remaining.len().min(room.saturating_mul(536));
+                    if limit == 0 {
                         return false;
                     }
-                    remaining = &remaining[size..];
+                    let size = if self.output.tcp_offload {
+                        match stream.send_offloaded(&mut remaining, limit).await {
+                            Ok(size) => size,
+                            Err(_) => return false,
+                        }
+                    } else {
+                        if stream.send(&remaining[..limit]).await.is_err() {
+                            return false;
+                        }
+                        bytes::Buf::advance(&mut remaining, limit);
+                        limit
+                    };
                     self.output.stats.downloaded.fetch_add(size as u64, Relaxed);
                     meter.download(size);
                 }
@@ -943,7 +959,7 @@ impl Relay {
                     return false;
                 }
             };
-            let room = self.output.room().await;
+            let room = self.output.room(stream.output_shard()).await;
             let limit = available
                 .min(DOWNLOAD_FILL_LIMIT)
                 .min(room.saturating_mul(536));

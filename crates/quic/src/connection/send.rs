@@ -370,6 +370,8 @@ impl Connection {
         if !builder.writer().write_ack(&ack) {
             return false;
         }
+        self.receive_statistics.ack_frames_sent += 1;
+        self.receive_statistics.ack_ranges_sent += 1 + ack.additional_ranges.len() as u64;
         space.ack_tracker.commit_ack();
         space
             .ack_tracker
@@ -518,7 +520,7 @@ impl Connection {
                 break;
             };
             let data = crypto.bytes(segment.offset, length);
-            if !builder.writer().write_crypto(segment.offset, data) {
+            if !builder.writer().write_crypto(segment.offset, &data) {
                 break;
             }
             crypto.mark_sent(Segment {
@@ -553,7 +555,7 @@ impl Connection {
                 CrumbledFrame::Padding(count) => builder.writer().write_padding(count),
                 CrumbledFrame::Crypto { offset, length } => builder
                     .writer()
-                    .write_crypto(offset, space.crypto_send.bytes(offset, length)),
+                    .write_crypto(offset, &space.crypto_send.bytes(offset, length)),
             });
             debug_assert!(
                 is_written,
@@ -972,7 +974,7 @@ impl Connection {
                     let data = send.bytes(piece.offset, piece.length);
                     if !builder
                         .writer()
-                        .write_stream(id.0, piece.offset, data, piece.fin)
+                        .write_stream(id.0, piece.offset, &data, piece.fin)
                     {
                         break;
                     }

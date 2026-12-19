@@ -73,7 +73,8 @@ pub(crate) struct AckFrame {
 }
 
 impl AckFrame {
-    pub(crate) const MAX_RANGES: usize = 32;
+    // 两个 32 包批次即使交替丢包也能完整描述。64 对最长 varint 仍能放入 1200 字节包。
+    pub(crate) const MAX_RANGES: usize = 64;
 
     pub(crate) fn ranges(&self) -> impl Iterator<Item = RangeInclusive<u64>> + '_ {
         let mut smallest = self.largest_acknowledged - self.first_range;

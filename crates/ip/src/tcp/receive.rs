@@ -1,8 +1,9 @@
+use bytes::Bytes;
 use std::{collections::VecDeque, mem};
 
 #[derive(Debug, Default)]
 pub(crate) struct ReceiveBuffer {
-    sealed: VecDeque<Vec<u8>>,
+    sealed: VecDeque<Bytes>,
     tail: Vec<u8>,
     unsealed_since: Option<u32>,
 }
@@ -13,7 +14,7 @@ impl ReceiveBuffer {
     }
 
     pub(crate) fn unread_len(&self) -> usize {
-        self.sealed.iter().map(Vec::len).sum::<usize>() + self.tail.len()
+        self.sealed.iter().map(Bytes::len).sum::<usize>() + self.tail.len()
     }
 
     pub(crate) fn has_readable(&self, flushing: bool) -> bool {
@@ -50,14 +51,19 @@ impl ReceiveBuffer {
         }
     }
 
+    pub(crate) fn append_shared(&mut self, data: Bytes) {
+        self.seal();
+        self.sealed.push_back(data);
+    }
+
     pub(crate) fn seal(&mut self) {
         if !self.tail.is_empty() {
-            self.sealed.push_back(mem::take(&mut self.tail));
+            self.sealed.push_back(mem::take(&mut self.tail).into());
         }
         self.unsealed_since = None;
     }
 
-    pub(crate) fn next(&mut self, flushing: bool) -> Option<Vec<u8>> {
+    pub(crate) fn next(&mut self, flushing: bool) -> Option<Bytes> {
         if let Some(chunk) = self.sealed.pop_front() {
             return Some(chunk);
         }
@@ -65,7 +71,7 @@ impl ReceiveBuffer {
             return None;
         }
         self.unsealed_since = None;
-        Some(mem::take(&mut self.tail))
+        Some(mem::take(&mut self.tail).into())
     }
 
     pub(crate) fn clear(&mut self) {

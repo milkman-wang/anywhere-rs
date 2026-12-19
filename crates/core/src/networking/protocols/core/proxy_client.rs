@@ -23,6 +23,7 @@ pub struct ProxyClient {
     xhttp: xhttp::Pool,
     vision_udp: vision_udp::Pool,
     hysteria: hysteria::Pool,
+    hysteria_fast_open: bool,
     nowhere: nowhere::Pool,
 }
 
@@ -35,8 +36,15 @@ impl ProxyClient {
             xhttp: xhttp::Pool::default(),
             vision_udp: vision_udp::Pool::default(),
             hysteria: hysteria::Pool::default(),
+            hysteria_fast_open: false,
             nowhere: nowhere::Pool::default(),
         }
+    }
+
+    /// 仅用于同时启动上行和下行的转发器。HY2 拒绝和超时由首次读取返回。
+    pub fn with_hysteria_fast_open(mut self) -> Self {
+        self.hysteria_fast_open = true;
+        self
     }
 
     pub fn close_sessions(&self) {
@@ -197,7 +205,15 @@ impl ProxyClient {
             }
             let mut tunnel = None;
             for (index, hop) in hops.into_iter().enumerate().skip(start) {
-                tunnel = Some(hop.open(self, &prefix[..index], tunnel).await?);
+                tunnel = Some(
+                    hop.open(
+                        self,
+                        &prefix[..index],
+                        tunnel,
+                        self.hysteria_fast_open && index == prefix.len(),
+                    )
+                    .await?,
+                );
             }
             tunnel.ok_or_else(|| invalid(exit, "empty proxy chain"))
         })
@@ -328,6 +344,7 @@ impl<'a> Hop<'a> {
         client: &ProxyClient,
         prefix: &[ProxyConfiguration],
         tunnel: Option<AnyProxyConnection>,
+        fast_open: bool,
     ) -> Result<AnyProxyConnection> {
         let dialer = &client.dialer;
         let Self {
@@ -351,12 +368,20 @@ impl<'a> Hop<'a> {
             Connector::Direct(initial_data) => {
                 direct::connect(dialer, host, port, initial_data).await
             }
-            Connector::Hysteria(request, Some(session)) => session.open(dialer, request).await,
-            Connector::Hysteria(request, None) => {
-                client
-                    .hysteria
-                    .connect(dialer, config, prefix, tunnel, request)
-                    .await
+            Connector::Hysteria(request, reserved) => {
+                let session = match reserved {
+                    Some(session) => session,
+                    None => client
+                        .hysteria
+                        .session(dialer, config, prefix, tunnel)
+                        .await
+                        .traced(
+                            Wire::Hysteria,
+                            "session",
+                            Some(format!("{}:{}", config.server_address, config.server_port)),
+                        )?,
+                };
+                session.open(dialer, request, fast_open).await
             }
             Connector::Nowhere(request, Some(reservation)) => {
                 handshake_timeout(dialer, Wire::Nowhere, reservation.open(request)).await

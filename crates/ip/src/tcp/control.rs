@@ -3,7 +3,7 @@ use std::{collections::VecDeque, mem, ops::Range, sync::Arc, time::Instant};
 use super::{
     growth::Growth,
     receive::ReceiveBuffer,
-    segment::Segment,
+    segment::{self, Buffers, Segment},
     sequence::{at_or_before, before, between, earliest},
     template::{Fields, PacketTemplate},
     tuning::{
@@ -129,6 +129,7 @@ pub(crate) struct ControlBlock {
     acknowledged: u32,
     unsent: VecDeque<Segment>,
     unacked: VecDeque<Segment>,
+    pub(crate) buffers: Buffers,
     unsent_oversize: usize,
     reserved_segments: usize,
 
@@ -210,6 +211,7 @@ impl ControlBlock {
             acknowledged: initial_sequence,
             unsent: VecDeque::new(),
             unacked: VecDeque::new(),
+            buffers: Buffers::default(),
             unsent_oversize: 0,
             reserved_segments: 0,
 
@@ -262,6 +264,10 @@ impl ControlBlock {
         self.send_buffer as usize
     }
 
+    pub(crate) fn send_buffer_used(&self) -> usize {
+        (self.send_buffer_limit - self.send_buffer) as usize
+    }
+
     pub(crate) fn is_drained(&self) -> bool {
         self.unsent.is_empty() && self.unacked.is_empty()
     }
@@ -303,6 +309,31 @@ impl ControlBlock {
         if count == 0 || !self.enqueue_bytes(&bytes[..count]) {
             return 0;
         }
+        count
+    }
+
+    // 卸载块仍按有效载荷字节扣减发送额度，确认前与输出队列共享明文。
+    pub(crate) fn write_offloaded(&mut self, data: &mut bytes::Bytes, limit: usize) -> usize {
+        let count = limit.min(data.len()).min(self.fillable());
+        if count == 0 {
+            return 0;
+        }
+        let mss = self.send_segment_size();
+        let max_payload = MAX_PACKET_LEN - self.template.header_len() - tcp::HEADER_LEN;
+        let block = (max_payload / mss).min(64) * mss;
+        let mut remaining = count;
+        while remaining > 0 {
+            let len = remaining.min(block);
+            let mut segment = Segment::offload(self.send_buffered, data.split_to(len), mss as u16);
+            remaining -= len;
+            if remaining == 0 {
+                segment.flags.insert(Flags::PSH);
+            }
+            self.unsent.push_back(segment);
+            self.send_buffered = self.send_buffered.wrapping_add(len as u32);
+        }
+        self.unsent_oversize = 0;
+        self.send_buffer -= count as u32;
         count
     }
 
@@ -410,7 +441,7 @@ impl ControlBlock {
         }
     }
 
-    pub(crate) fn release_growth(&mut self) {
+    fn release_growth(&mut self) {
         if self.reserved_growth > 0 {
             self.growth.release(mem::take(&mut self.reserved_growth));
         }
@@ -426,13 +457,13 @@ impl ControlBlock {
             return;
         }
         let window = self.send_window;
-        let Some(first) = self.unsent.front() else {
+        if self.unsent.is_empty() {
             if self.acknowledge_now {
                 self.send_empty_acknowledgment();
             }
             return;
-        };
-        if !self.fits_window(first, window) {
+        }
+        if !self.prepare_front(window) {
             if self.unacked.is_empty() && self.persist_backoff == 0 {
                 self.persist_start = self.ticks;
                 self.persist_backoff = 1;
@@ -444,11 +475,7 @@ impl ControlBlock {
             return;
         }
         self.persist_backoff = 0;
-        while self
-            .unsent
-            .front()
-            .is_some_and(|segment| self.fits_window(segment, window))
-        {
+        while self.prepare_front(window) {
             let Some(mut segment) = self.unsent.pop_front() else {
                 break;
             };
@@ -577,7 +604,13 @@ impl ControlBlock {
         }
     }
 
-    pub(crate) fn input(&mut self, header: &TcpHeader, options: &[u8], payload: &[u8]) {
+    pub(crate) fn input(
+        &mut self,
+        header: &TcpHeader,
+        options: &[u8],
+        payload: &[u8],
+        storage: Option<&bytes::Bytes>,
+    ) {
         let sequence = header.sequence;
         let acknowledgment = header.acknowledgment;
         let flags = header.flags;
@@ -690,7 +723,7 @@ impl ControlBlock {
             TcpState::TimeWait | TcpState::Closed => {}
         }
 
-        if arrival.acknowledged > 0 {
+        if arrival.acknowledged > 0 && !self.batching {
             self.effects.push(Effect::Acknowledged);
         }
         if arrival.closed {
@@ -709,7 +742,16 @@ impl ControlBlock {
                 return;
             }
             if let Some(range) = arrival.data {
-                self.deliver(&payload[range], arrival.push);
+                let data = &payload[range];
+                if let Some(owner) = storage
+                    && data.len() >= 32 * 1024
+                    && self.attached
+                {
+                    self.received.append_shared(owner.slice_ref(data));
+                    self.effects.push(Effect::Readable);
+                } else {
+                    self.deliver(data, arrival.push);
+                }
             }
             let mut contiguous = mem::take(&mut self.contiguous);
             for (bytes, push) in contiguous.drain(..) {
@@ -871,8 +913,8 @@ impl ControlBlock {
             self.retransmission_timeout = self.base_timeout();
             self.duplicate_acknowledgments = 0;
             self.acknowledged = acknowledgment;
-            let freed = free_acknowledged(&mut self.unacked, acknowledgment)
-                + free_acknowledged(&mut self.unsent, acknowledgment)
+            let freed = free_acknowledged(&mut self.unacked, acknowledgment, &mut self.buffers)
+                + free_acknowledged(&mut self.unsent, acknowledgment, &mut self.buffers)
                 + release_prefix(self.unacked.front_mut(), acknowledgment)
                 + release_prefix(self.unsent.front_mut(), acknowledgment);
             if self.unsent.is_empty() {
@@ -1190,7 +1232,7 @@ impl ControlBlock {
                 self.send_buffered.wrapping_add(position as u32),
                 Flags::NONE,
                 &bytes[position..position + count],
-                segment_size,
+                self.buffers.take(segment_size),
             ));
             oversize = segment_size - count;
             position += count;
@@ -1246,6 +1288,7 @@ impl ControlBlock {
     fn purge(&mut self) {
         self.unsent.clear();
         self.unacked.clear();
+        self.buffers = Buffers::default();
         self.unsent_oversize = 0;
         self.retransmission_start = None;
         self.discard_out_of_order();
@@ -1353,6 +1396,21 @@ impl ControlBlock {
         u32::from(PERSIST_BACKOFF[slot])
     }
 
+    fn prepare_front(&mut self, window: u32) -> bool {
+        let Some(head) = self.unsent.front() else {
+            return false;
+        };
+        if self.fits_window(head, window) {
+            return true;
+        }
+        let Some(mss) = head.offload_mss() else {
+            return false;
+        };
+        let room = window.saturating_sub(head.sequence.wrapping_sub(self.acknowledged)) as usize;
+        // 不让大块等待整个窗口。窗口不足一段时沿用原有的坚持计时器。
+        self.split_first_unsent(room / mss * mss)
+    }
+
     fn fits_window(&self, segment: &Segment, window: u32) -> bool {
         segment
             .sequence
@@ -1428,9 +1486,15 @@ impl ControlBlock {
     }
 
     fn requeue_first_unacked(&mut self) -> bool {
-        let Some(segment) = self.unacked.pop_front() else {
+        let Some(mut segment) = self.unacked.pop_front() else {
             return false;
         };
+        // 快速重传只补发一个 MSS，剩余数据仍在等待确认。
+        if let Some(mss) = segment.offload_mss()
+            && segment.len() > mss
+        {
+            self.unacked.push_front(segment.split_off(mss));
+        }
         if insert_ordered(&mut self.unsent, segment) + 1 == self.unsent.len() {
             self.unsent_oversize = 0;
         }
@@ -1486,7 +1550,7 @@ impl ControlBlock {
                 self.acknowledged,
                 Flags::ACK,
                 &head.payload()[offset..=offset],
-                1,
+                segment::buffer(1),
             )
         } else if offset == head.len() && head.flags.contains(Flags::FIN) {
             Segment::control(self.acknowledged, Flags::ACK | Flags::FIN)
@@ -1518,13 +1582,17 @@ fn insert_ordered(queue: &mut VecDeque<Segment>, segment: Segment) -> usize {
     index
 }
 
-fn free_acknowledged(queue: &mut VecDeque<Segment>, acknowledged: u32) -> u32 {
+fn free_acknowledged(
+    queue: &mut VecDeque<Segment>,
+    acknowledged: u32,
+    buffers: &mut Buffers,
+) -> u32 {
     let mut freed = 0;
     while let Some(first) = queue.front()
         && at_or_before(first.end(), acknowledged)
     {
         freed += first.len() as u32;
-        queue.pop_front();
+        buffers.recycle(queue.pop_front().unwrap());
     }
     freed
 }
@@ -1542,4 +1610,265 @@ fn release_prefix(segment: Option<&mut Segment>, acknowledged: u32) -> u32 {
     }
     segment.drop_prefix(count);
     count as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tcp::ConnectionKey;
+
+    fn established(ipv6: bool, mss: u16) -> (ControlBlock, TcpHeader) {
+        let key = if ipv6 {
+            ConnectionKey::new(
+                "[fd00::1]:1000".parse().unwrap(),
+                "[fd00::2]:443".parse().unwrap(),
+            )
+        } else {
+            ConnectionKey::new(([10, 0, 0, 1], 1000).into(), ([10, 0, 0, 2], 443).into())
+        };
+        let initial = u32::MAX - 2000;
+        let syn = InboundSegment {
+            key,
+            header: TcpHeader {
+                source_port: 1000,
+                destination_port: 443,
+                sequence: 1,
+                acknowledgment: 0,
+                data_offset: 20,
+                flags: Flags::SYN,
+                window: u16::MAX,
+            },
+            options: if mss == 0 {
+                &[]
+            } else {
+                &[2, 4, (mss >> 8) as u8, mss as u8]
+            },
+            payload: &[],
+            storage: None,
+        };
+        let mut core = ControlBlock::new(
+            &syn,
+            initial,
+            0,
+            false,
+            Arc::new(Growth::new(0, WINDOW, WINDOW)),
+        );
+        core.send_syn_ack();
+        let ack = TcpHeader {
+            sequence: 2,
+            acknowledgment: initial + 1,
+            flags: Flags::ACK,
+            ..syn.header
+        };
+        core.input(&ack, &[], &[], None);
+        core.effects.clear();
+        (core, ack)
+    }
+
+    #[test]
+    fn ipv6_mss_without_option_and_with_small_peer_limit() {
+        // 沿用保守的小段回退；带选项时遵守对端的实际路径上限。
+        for (v6, offered, expected) in [
+            (true, 0, 536),
+            (true, 1220, 1220),
+            (true, 1440, 1440),
+            (false, 0, 536),
+        ] {
+            let (core, _) = established(v6, offered);
+            assert_eq!(core.send_segment_size(), expected);
+        }
+    }
+
+    #[test]
+    fn large_upload_shares_only_the_accepted_range_after_a_small_tail() {
+        let (mut core, mut ack) = established(false, 1460);
+        core.input(&ack, &[], b"abc", None);
+        ack.sequence += 3;
+        let storage = bytes::Bytes::from(vec![7; 65000]);
+        core.input(&ack, &[], &storage[50..], Some(&storage));
+        assert_eq!(&core.received.next(false).unwrap()[..], b"abc");
+        let data = core.received.next(false).unwrap();
+        assert_eq!(data.as_ptr(), storage[50..].as_ptr());
+        assert_eq!(data.len(), storage.len() - 50);
+        assert_eq!(core.received.unread_len(), 0);
+        core.consume(data.len() + 3);
+        assert_eq!(core.receive_window, core.window_max());
+    }
+
+    #[test]
+    fn shared_offload_headers_and_window_boundaries() {
+        for (v6, mss, ip) in [(false, 1460, 20), (true, 1440, 40)] {
+            let (mut core, mut ack) = established(v6, mss);
+            let mut data = bytes::Bytes::from(vec![37; 80_000]);
+            let original = data.clone();
+            assert_eq!(core.write_offloaded(&mut data, 80_000), 80_000);
+            assert!(data.is_empty());
+            core.output();
+            let mut offset = 0;
+            while !core.is_drained() {
+                let before = offset;
+                for effect in core.effects.drain(..) {
+                    let Effect::Packet(packet) = effect else {
+                        continue;
+                    };
+                    let (header, payload, size) = packet.tcp_offload().unwrap();
+                    assert_eq!(size, mss);
+                    assert_eq!(payload.as_ptr(), original[offset..].as_ptr());
+                    assert_eq!(packet.packet_count(), payload.len().div_ceil(mss as usize));
+                    let len = header.len() + payload.len();
+                    assert!(len <= 65535);
+                    let seq = u32::from_be_bytes(header[ip + 4..ip + 8].try_into().unwrap());
+                    assert_eq!(seq, (u32::MAX - 1999).wrapping_add(offset as u32));
+                    let addresses = if v6 {
+                        assert_eq!(&header[4..6], &((len - ip) as u16).to_be_bytes());
+                        &header[8..40]
+                    } else {
+                        assert_eq!(&header[2..4], &(len as u16).to_be_bytes());
+                        assert_eq!(crate::checksum::sum(&header[..ip]), 0xffff);
+                        &header[12..20]
+                    };
+                    let seed = addresses
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                        .sum::<u32>()
+                        + 6
+                        + (len - ip) as u32;
+                    assert_eq!(
+                        &header[ip + 16..ip + 18],
+                        &crate::checksum::fold(u64::from(seed)).to_be_bytes()
+                    );
+                    offset += payload.len();
+                    assert_eq!(header[ip + 13] & 8 != 0, offset == original.len());
+                }
+                assert!(offset > before && offset - before <= u16::MAX as usize);
+                ack.acknowledgment = core.send_next;
+                core.input(&ack, &[], &[], None);
+            }
+            assert_eq!(offset, original.len());
+            assert_eq!(core.send_buffer_used(), 0);
+        }
+    }
+
+    #[test]
+    fn partial_ack_fast_retransmit_and_fin_preserve_shared_data() {
+        let (mut core, mut ack) = established(false, 1460);
+        core.send_window = 3 * 1460 + 100;
+        let mut data = bytes::Bytes::from((0..9000).map(|i| i as u8).collect::<Vec<_>>());
+        let original = data.clone();
+        core.write_offloaded(&mut data, 9000);
+        core.enqueue_fin();
+        core.output();
+        assert_eq!(core.unacked[0].len(), 3 * 1460);
+        assert!(!core.unacked[0].flags.intersects(Flags::FIN | Flags::PSH));
+        assert!(core.unsent[0].flags.contains(Flags::FIN | Flags::PSH));
+        let Effect::Packet(first) = core.effects.pop().unwrap() else {
+            panic!()
+        };
+        ack.acknowledgment = ack.acknowledgment.wrapping_add(511);
+        ack.window = 3 * 1460;
+        for _ in 0..4 {
+            core.input(&ack, &[], &[], None);
+        }
+        assert!(core.in_fast_recovery);
+        assert_eq!(core.unacked[0].payload(), &original[511..511 + 1460]);
+        assert_eq!(first.tcp_offload().unwrap().1, &original[..3 * 1460]);
+        assert_eq!(core.send_buffer_used(), 9000 - 511);
+        ack.acknowledgment = core.send_next;
+        ack.window = u16::MAX;
+        core.input(&ack, &[], &[], None);
+        assert!(
+            core.unacked
+                .back()
+                .unwrap()
+                .flags
+                .contains(Flags::FIN | Flags::PSH)
+        );
+        ack.acknowledgment = core.send_next.wrapping_sub(1);
+        core.input(&ack, &[], &[], None);
+        assert_eq!(core.send_buffer_used(), 0);
+        assert_eq!(core.unacked[0].sequence_len(), 1);
+        ack.acknowledgment = core.send_next;
+        core.input(&ack, &[], &[], None);
+        assert!(core.is_drained());
+    }
+
+    #[test]
+    fn four_downloads_stop_at_the_limit_and_resume_after_ack() {
+        let limit = 512 * 1024;
+        let growth = Arc::new(Growth::new(32 * 1024 * 1024, WINDOW, limit));
+        let mut ack = TcpHeader {
+            source_port: 1000,
+            destination_port: 443,
+            sequence: 1,
+            acknowledgment: 0,
+            data_offset: 20,
+            flags: Flags::SYN,
+            window: u16::MAX,
+        };
+        let mut streams: Vec<_> = (1000..1004)
+            .map(|port| {
+                let syn = InboundSegment {
+                    key: ConnectionKey::new(
+                        ([10, 0, 0, 1], port).into(),
+                        ([10, 0, 0, 2], 443).into(),
+                    ),
+                    header: TcpHeader {
+                        source_port: port,
+                        ..ack
+                    },
+                    options: &[2, 4, 5, 180, 1, 3, 3, 14],
+                    payload: &[],
+                    storage: None,
+                };
+                let mut core = ControlBlock::new(&syn, 10, 0, false, growth.clone());
+                core.send_syn_ack();
+                core.input(
+                    &TcpHeader {
+                        sequence: 2,
+                        acknowledgment: 11,
+                        flags: Flags::ACK,
+                        ..syn.header
+                    },
+                    &[],
+                    &[],
+                    None,
+                );
+                core.effects.clear();
+                core
+            })
+            .collect();
+        ack.flags = Flags::ACK;
+        ack.sequence = 2;
+        let data = vec![42; 128 * 1024];
+        for round in 0..8 {
+            for core in &mut streams {
+                let mut sent = 0;
+                loop {
+                    let written = if round % 2 == 0 {
+                        core.write(&data)
+                    } else {
+                        core.send_capacity(data.len());
+                        core.write_offloaded(&mut bytes::Bytes::copy_from_slice(&data), data.len())
+                    };
+                    if written == 0 {
+                        break;
+                    }
+                    sent += written;
+                    core.output();
+                    core.effects.clear();
+                }
+                assert_eq!(sent, limit as usize);
+                assert_eq!(core.fillable(), 0);
+                assert_eq!(core.send_buffer_used(), limit as usize);
+                assert_eq!(core.write(&data), 0);
+                ack.acknowledgment = core.send_next;
+                core.input(&ack, &[], &[], None);
+                assert!(core.is_drained());
+                assert_eq!(core.send_buffer_used(), 0);
+                assert_eq!(core.fillable(), limit as usize);
+            }
+        }
+    }
 }

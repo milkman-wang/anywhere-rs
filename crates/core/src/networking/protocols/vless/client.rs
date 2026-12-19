@@ -291,14 +291,11 @@ impl<'a> VlessClient<'a> {
                 detail: "negotiated ALPN incompatible with transport".into(),
             }));
         }
-        if self.vision_initial.is_some() && self.encryption.is_none() {
-            if !record.is_tls13() {
-                record.cancel();
-                return Err(error(ProxyError::HandshakeFailed {
-                    detail: "Vision requires TLS 1.3".into(),
-                }));
-            }
-            return Ok(AnyByteTransport::new(record.with_single_record_reads()));
+        if self.vision_initial.is_some() && self.encryption.is_none() && !record.is_tls13() {
+            record.cancel();
+            return Err(error(ProxyError::HandshakeFailed {
+                detail: "Vision requires TLS 1.3".into(),
+            }));
         }
         Ok(AnyByteTransport::new(record))
     }

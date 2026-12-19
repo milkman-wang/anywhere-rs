@@ -16,8 +16,8 @@ mod transport_parameters;
 mod varint;
 
 pub use connection::{
-    Connection, ConnectionBuilder, ConnectionState, Event, HandshakeAction, Statistics,
-    TimeoutKind, TlsProvider, Transmit,
+    Connection, ConnectionBuilder, ConnectionState, Event, HandshakeAction, ReceiveStatistics,
+    Statistics, TimeoutKind, TlsProvider, Transmit,
 };
 pub use crypto::{CipherSuite, EncryptionLevel};
 pub use error::{CloseReason, Error, TlsAlert, TlsError, TransportErrorCode};

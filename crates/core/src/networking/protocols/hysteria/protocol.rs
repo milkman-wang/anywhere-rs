@@ -60,12 +60,15 @@ async fn read_field(handshake: &mut Handshake, limit: usize) -> Result<Bytes> {
     }
 }
 
-pub(super) async fn tcp_handshake(handshake: &mut Handshake, address: &str) -> Result<()> {
+pub(super) fn tcp_request(address: &str) -> Bytes {
     let mut frame = BytesMut::new();
     varint::encode(&mut frame, 0x401);
     put_field(&mut frame, address.as_bytes());
     put_field(&mut frame, &padding(64, 511));
-    handshake.send(frame.freeze()).await?;
+    frame.freeze()
+}
+
+pub(super) async fn tcp_response(handshake: &mut Handshake) -> Result<()> {
     let status = handshake.read_exact(1).await?[0];
     let message = read_field(handshake, MAX_MESSAGE).await?;
     read_field(handshake, MAX_PADDING).await?;

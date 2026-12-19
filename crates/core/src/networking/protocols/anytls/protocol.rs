@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::{AnyTlsConfiguration, error};
@@ -70,14 +72,96 @@ pub(super) fn frame(command: u8, id: u32, payload: &[u8]) -> BytesMut {
     bytes
 }
 
-pub(super) fn next_frame(buffer: &mut BytesMut) -> Option<(u8, u32, Bytes)> {
-    let mut head = buffer.get(..HEADER)?;
-    let command = head.get_u8();
-    let id = head.get_u32();
-    let len = usize::from(head.get_u16());
-    if buffer.len() < HEADER + len {
-        return None;
+#[derive(Default)]
+pub(super) struct Frames {
+    chunks: VecDeque<Bytes>,
+    available: usize,
+    pending: Option<(u8, u32, usize)>,
+}
+
+impl Frames {
+    pub fn push(&mut self, chunk: Bytes) {
+        debug_assert!(!chunk.is_empty());
+        self.available += chunk.len();
+        self.chunks.push_back(chunk);
     }
-    buffer.advance(HEADER);
-    Some((command, id, buffer.split_to(len).freeze()))
+
+    // 收齐一帧后才交付。PSH 是字节流，跨 TLS 记录时逐片交付；
+    // 控制消息仍需连续内容，只有它和跨界的 7 字节头才需要拼接。
+    pub fn next(&mut self) -> Option<(u8, u32, Bytes)> {
+        if self.pending.is_none() {
+            if self.available < HEADER {
+                return None;
+            }
+            let mut head = self.take(HEADER);
+            self.pending = Some((head.get_u8(), head.get_u32(), usize::from(head.get_u16())));
+        }
+        let (command, id, len) = self.pending?;
+        if self.available < len {
+            return None;
+        }
+        let count = if command == PSH && len > 0 {
+            len.min(self.chunks[0].len())
+        } else {
+            len
+        };
+        self.pending = (count < len).then_some((command, id, len - count));
+        Some((command, id, self.take(count)))
+    }
+
+    fn take(&mut self, count: usize) -> Bytes {
+        if count == 0 {
+            return Bytes::new();
+        }
+        self.available -= count;
+        if self.chunks[0].len() == count {
+            return self.chunks.pop_front().unwrap();
+        }
+        if self.chunks[0].len() > count {
+            return self.chunks[0].split_to(count);
+        }
+        let mut out = BytesMut::with_capacity(count);
+        while out.len() < count {
+            let chunk = self.chunks.front_mut().unwrap();
+            let len = chunk.len().min(count - out.len());
+            out.extend_from_slice(&chunk.split_to(len));
+            if chunk.is_empty() {
+                self.chunks.pop_front();
+            }
+        }
+        out.freeze()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_header_payload_and_control_keep_frame_boundaries() {
+        let mut frames = Frames::default();
+        let mut wire = frame(PSH, 17, b"abcdef");
+        append(&mut wire, SERVER_SETTINGS, 0, b"v=2");
+        append(&mut wire, FIN, 17, &[]);
+        let mut wire = wire.freeze();
+        let ptr = wire.as_ptr();
+        for n in [3, HEADER - 3 + 2] {
+            frames.push(wire.split_to(n));
+            assert!(frames.next().is_none());
+        }
+        frames.push(wire.split_to(4 + HEADER + 1));
+        for (start, expected) in [(0, &b"ab"[..]), (2, &b"cdef"[..])] {
+            let (cmd, id, data) = frames.next().unwrap();
+            assert_eq!((cmd, id, &data[..]), (PSH, 17, expected));
+            assert_eq!(data.as_ptr(), ptr.wrapping_add(HEADER + start));
+        }
+        assert!(frames.next().is_none());
+        frames.push(wire);
+        assert_eq!(
+            frames.next(),
+            Some((SERVER_SETTINGS, 0, Bytes::from_static(b"v=2")))
+        );
+        assert_eq!(frames.next(), Some((FIN, 17, Bytes::new())));
+        assert!(frames.next().is_none());
+    }
 }

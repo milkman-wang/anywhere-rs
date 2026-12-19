@@ -24,7 +24,7 @@ use crate::{
     wire::tcp::{Flags, Options},
 };
 
-const SHARD_COUNT: usize = 16;
+pub(crate) const SHARD_COUNT: usize = 16;
 const TIMER_SLACK: Duration = Duration::from_millis(50);
 const INITIAL_SEQUENCE_STEP: u32 = 64001;
 
@@ -60,6 +60,28 @@ struct Timer {
     armed: Option<u32>,
     delayed: Vec<Arc<Connection>>,
     delayed_due: Option<Duration>,
+}
+
+fn for_each_flow<'a>(
+    segments: &[InboundSegment<'a>],
+    mut deliver: impl FnMut(&[InboundSegment<'a>]),
+) {
+    let mut group = arrayvec::ArrayVec::<_, INPUT_BATCH_LIMIT>::new();
+    let mut pending = (1u64 << segments.len()) - 1;
+    while pending != 0 {
+        let key = segments[pending.trailing_zeros() as usize].key;
+        let mut candidates = pending;
+        while candidates != 0 {
+            let index = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            if segments[index].key == key {
+                group.push(segments[index]);
+                pending &= !(1 << index);
+            }
+        }
+        deliver(&group);
+        group.clear();
+    }
 }
 
 impl Stack {
@@ -114,12 +136,54 @@ impl Stack {
     }
 
     pub fn input_batch<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) {
+        self.input_decoded(packets.into_iter().map(decode));
+    }
+
+    /// 大块按序 TCP 载荷可共享底层读缓冲，其他包的处理顺序与 input_batch 相同。
+    pub fn input_owned_batch(
+        &self,
+        data: bytes::Bytes,
+        ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    ) {
+        self.input_decoded(ranges.into_iter().map(|range| {
+            let mut packet = decode(&data[range]);
+            if let Decoded::Segment(segment) = &mut packet {
+                segment.storage = Some(&data);
+            }
+            packet
+        }));
+    }
+
+    fn input_decoded<'a>(&self, mut packets: impl Iterator<Item = Decoded<'a>>) {
         let Some(generation) = self.shared.live_generation() else {
             return;
         };
+        // 设备每批至多 32 个包。混合 TCP 批也放在栈上，按流首次出现的
+        // 顺序投递，同流内保持原顺序。遇到非 TCP 或更长的调用仍用通用分组。
+        let mut tcp = arrayvec::ArrayVec::<InboundSegment<'_>, INPUT_BATCH_LIMIT>::new();
         let mut batch = InboundBatch::default();
-        for packet in packets {
-            batch.push(decode(packet));
+        for packet in packets.by_ref() {
+            match packet {
+                Decoded::Segment(segment) if !tcp.is_full() => tcp.push(segment),
+                other => {
+                    for segment in tcp.drain(..) {
+                        batch.push(Decoded::Segment(segment));
+                    }
+                    batch.push(other);
+                    for rest in packets {
+                        batch.push(rest);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(first) = tcp.first() {
+            if tcp.iter().all(|s| s.key == first.key) {
+                self.shared.deliver_group(&tcp, generation);
+            } else {
+                for_each_flow(&tcp, |group| self.shared.deliver_group(group, generation));
+            }
+            return;
         }
         if !self.shared.is_live(generation) {
             return;
@@ -226,6 +290,15 @@ impl Stack {
             .count()
     }
 
+    /// 当前 TCP 发送缓冲已占用的有效载荷字节数，包含正在填充的预留空间。
+    pub fn tcp_buffered_bytes(&self) -> usize {
+        self.shared
+            .connections()
+            .iter()
+            .map(|c| c.send_buffer_used())
+            .sum()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.connection_count() == 0
     }
@@ -260,8 +333,13 @@ impl Shared {
         self.config.ack_delay.is_some()
     }
 
-    pub(crate) fn output(&self, packets: Vec<OutboundPacket>) {
-        self.handler.output(packets);
+    pub(crate) fn output_tcp_packet(&self, key: &ConnectionKey, packet: OutboundPacket) {
+        self.handler
+            .output_tcp_packet(key.shard(SHARD_COUNT), packet);
+    }
+
+    pub(crate) fn output_tcp(&self, key: &ConnectionKey, packets: Vec<OutboundPacket>) {
+        self.handler.output_tcp(key.shard(SHARD_COUNT), packets);
     }
 
     pub(crate) fn accept(&self, connection: PendingConnection) {
@@ -498,4 +576,44 @@ impl Shared {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::tcp::TcpHeader;
+
+    #[test]
+    fn mixed_batch_preserves_flow_and_duplicate_ack_order() {
+        let segments: [_; INPUT_BATCH_LIMIT] = std::array::from_fn(|i| {
+            let port = [1003, 1001, 1004, 1002][i % 4];
+            InboundSegment {
+                key: ConnectionKey::new(([10, 0, 0, 1], port).into(), ([10, 0, 0, 2], 443).into()),
+                header: TcpHeader {
+                    source_port: port,
+                    destination_port: 443,
+                    sequence: i as u32,
+                    acknowledgment: (i / 8) as u32,
+                    data_offset: 20,
+                    flags: Flags::ACK,
+                    window: u16::MAX,
+                },
+                options: &[],
+                payload: &[],
+                storage: None,
+            }
+        });
+        let mut order = Vec::new();
+        for_each_flow(&segments, |group| {
+            let index = order.len();
+            order.push(group[0].key.remote.port());
+            assert_eq!(group.len(), 8);
+            for (i, segment) in group.iter().enumerate() {
+                assert_eq!(segment.key, group[0].key);
+                assert_eq!(segment.header.sequence as usize, index + i * 4);
+                assert_eq!(segment.header.acknowledgment as usize, i / 2);
+            }
+        });
+        assert_eq!(order, [1003, 1001, 1004, 1002]);
+    }
 }

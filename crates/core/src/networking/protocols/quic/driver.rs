@@ -15,7 +15,7 @@ use super::path::{Carrier, Network};
 use super::stream::StreamState;
 use super::tls::HandshakeInfo;
 use super::{connection_error, handshake_error, quic_error};
-use crate::networking::transport::{DatagramTransport, Dialer};
+use crate::networking::transport::{DatagramTransport, Dialer, RawBatch};
 use crate::utilities::monotonic_clock;
 use crate::utilities::timing::{
     DeadlineRegistration, DeadlineSource, DeadlineTimer, TickScheduler,
@@ -34,6 +34,10 @@ pub(super) struct Session {
     pub incoming: [VecDeque<StreamId>; 2],
     pub datagrams: VecDeque<Bytes>,
     pub wakeups: Wakeups,
+    pub receive_batches: u64,
+    pub full_batches: u64,
+    #[cfg(any(target_os = "linux", test))]
+    pub hysteria_pool: Option<(u64, usize)>,
     certificates: Option<Vec<Vec<u8>>>,
     armed_expiry: u64,
     coarse_expiry: Option<u64>,
@@ -54,8 +58,10 @@ impl Wakeups {
     pub fn stream(&mut self, changed: &Arc<Notify>) {
         if !self
             .streams
-            .last()
-            .is_some_and(|last| Arc::ptr_eq(last, changed))
+            .iter()
+            .rev()
+            .take(if cfg!(target_os = "linux") { 4 } else { 1 })
+            .any(|queued| Arc::ptr_eq(queued, changed))
         {
             self.streams.push(changed.clone());
         }
@@ -99,6 +105,10 @@ impl Shared {
                     incoming: Default::default(),
                     datagrams: VecDeque::new(),
                     wakeups: Wakeups::default(),
+                    receive_batches: 0,
+                    full_batches: 0,
+                    #[cfg(any(target_os = "linux", test))]
+                    hysteria_pool: None,
                     certificates: None,
                     armed_expiry: u64::MAX,
                     coarse_expiry: None,
@@ -229,7 +239,7 @@ impl Shared {
                 }
                 Event::StreamData { id, data, fin } => {
                     if let Some(stream) = session.streams.get_mut(&id) {
-                        stream.buffer.extend_from_slice(&data);
+                        stream.buffer.push(data);
                         stream.eof |= fin;
                         session.wakeups.stream(&stream.changed);
                     } else {
@@ -296,10 +306,12 @@ impl Shared {
         name: &str,
     ) -> Result<()> {
         let mut packets = Vec::with_capacity(BATCH_SIZE);
+        let mut processed = 0;
         loop {
             tokio::task::consume_budget().await;
             packets.clear();
-            let (path, result) = transport.receive(BATCH_SIZE, &mut packets).await;
+            let mut raw = RawBatch::default();
+            let (path, result) = transport.receive(BATCH_SIZE, &mut packets, &mut raw).await;
             if let Err(error) = result {
                 if let Some(path) = path {
                     if !self.migrate_stranded(path, &error).await {
@@ -309,18 +321,29 @@ impl Shared {
                 }
                 return Err(error);
             }
+            let count = raw.iter().len() + packets.len();
             let certificates = self.with(|session| {
                 let path = path.unwrap_or_else(|| session.engine.path());
                 let now = self.now();
-                for packet in &packets {
+                session.receive_batches += 1;
+                session.full_batches += u64::from(count == BATCH_SIZE);
+                for packet in raw.iter().chain(packets.iter().map(Bytes::as_ref)) {
                     session.engine.receive(packet, path, now);
                     self.events(session)?;
                 }
                 session.wakeups.flush = true;
                 Ok(session.certificates.take())
             })?;
+            drop(raw);
             if let Some(chain) = certificates {
                 self.verify_peer(chain, dialer.clone(), name.to_owned());
+            }
+            // read/write/timers 是同一 select! 的分支。热 socket 下不能等到
+            // Tokio 的整份协作预算耗尽才让写分支发 ACK 和 MAX_STREAM_DATA。
+            processed += count.max(1);
+            if processed >= BATCH_SIZE {
+                processed = 0;
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -357,6 +380,7 @@ impl Shared {
         let mut buffer = vec![0; size];
         let mut packets = Vec::with_capacity(BATCH_SIZE);
         let mut destinations = Vec::with_capacity(BATCH_SIZE);
+        let mut sent = 0;
         loop {
             tokio::task::consume_budget().await;
             packets.clear();
@@ -389,9 +413,19 @@ impl Shared {
                 let path = paths[0];
                 let end = offset + paths.len();
                 if let Err(error) = transport.send(path, &packets[offset..end]).await {
+                    // 本地地址消失时，写分支也可能先于读分支收到通知。
+                    #[cfg(target_os = "linux")]
+                    if self.migrate_stranded(path, &error).await {
+                        break;
+                    }
                     self.path_error(path, error)?;
                 }
                 offset = end;
+            }
+            sent += packets.len();
+            if sent >= BATCH_SIZE {
+                sent = 0;
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -439,6 +473,18 @@ impl Shared {
         dialer: Dialer,
         name: String,
     ) {
+        // 随机起点可能在本轮先写后读、下轮先读后写，让两个满批
+        // 共用一次 ACK。Linux 下先处理已到期的定时器和上批反馈。
+        // 读写各自仍会在一批后挂起，正常运行时所有分支都返回 Pending。
+        #[cfg(target_os = "linux")]
+        let outcome = tokio::select! {
+            biased;
+            () = self.shutdown.notified() => Ok(()),
+            result = self.timers() => result,
+            result = self.write(&carrier) => result,
+            result = self.read(&carrier, &dialer, &name) => result,
+        };
+        #[cfg(not(target_os = "linux"))]
         let outcome = tokio::select! {
             () = self.shutdown.notified() => Ok(()),
             result = self.read(&carrier, &dialer, &name) => result,
@@ -489,5 +535,82 @@ fn closed(reason: CloseReason, established: bool) -> Error {
             ..
         } => quic_error(QuicError::Closed { graceful: true }),
         _ => connection_error(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::networking::protocols::quic::{QuicConfig, QuicTls};
+    use crate::networking::transport::SystemPlatform;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn interleaved_streams_wake_once_per_batch() {
+        let mut wakeups = Wakeups::default();
+        let streams = std::array::from_fn::<_, 4, _>(|_| Arc::new(Notify::new()));
+        for i in 0..BATCH_SIZE {
+            wakeups.stream(&streams[i % streams.len()]);
+        }
+        assert_eq!(wakeups.streams.len(), 4);
+    }
+
+    struct Busy;
+
+    impl DatagramTransport for Busy {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn cancel(&self) {}
+        async fn send(&self, _: Bytes) -> Result<()> {
+            unreachable!()
+        }
+        async fn receive(&self) -> Result<Bytes> {
+            unreachable!()
+        }
+        async fn receive_batch(&self, limit: usize, packets: &mut Vec<Bytes>) -> Result<()> {
+            packets.resize(limit, Bytes::new());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn always_ready_reader_yields_to_flush_after_one_full_batch() {
+        let dialer = Dialer::new(SystemPlatform);
+        let config = QuicConfig::new("localhost", vec!["h3".into()]);
+        let info = Arc::new(HandshakeInfo::default());
+        let tls = QuicTls::new(
+            &config,
+            info.clone(),
+            dialer.quic_sessions.clone(),
+            false,
+            0,
+        )
+        .unwrap();
+        let addr = "127.0.0.1:443".parse().unwrap();
+        let engine = Connection::new(
+            config.tuning.parameters,
+            Path::new(addr, addr),
+            Box::new(tls),
+            timestamp(),
+        );
+        let shared = Shared::new(engine, info, None);
+        let carrier = Carrier::Fixed(Busy);
+        tokio::select! {
+            biased;
+            result = shared.read(&carrier, &dialer, "localhost") => panic!("{result:?}"),
+            () = shared.flush.notified() => {}
+        }
+        let connection = super::super::QuicConnection(Arc::new(super::super::Owner(shared)));
+        super::super::diagnostics::register(&connection);
+        connection.set_hysteria_pool(42, 2).unwrap();
+        let snapshot = super::super::connection_snapshots();
+        assert_eq!(snapshot[0]["hy2PoolId"], 42);
+        assert_eq!(snapshot[0]["hy2PoolLimit"], 2);
+        assert_eq!(snapshot[0]["hy2PoolSize"], 1);
+        assert_eq!(snapshot[0]["fullBatches"], 1);
+        assert!(snapshot[0]["udp"].is_null());
+        drop(connection);
+        assert!(super::super::connection_snapshots().is_empty());
     }
 }

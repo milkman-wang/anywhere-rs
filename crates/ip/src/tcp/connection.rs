@@ -42,6 +42,7 @@ enum Publication {
 pub(crate) struct Grant {
     pub(crate) bytes: usize,
     pub(crate) segment_size: usize,
+    pub(crate) buffers: Vec<Arc<[u8]>>,
     segments: usize,
 }
 
@@ -152,6 +153,10 @@ impl Connection {
         self.lock().core.send_buffer_space()
     }
 
+    pub(crate) fn send_buffer_used(&self) -> usize {
+        self.lock().core.send_buffer_used()
+    }
+
     pub(crate) fn is_time_wait(&self) -> bool {
         self.lock().core.state() == TcpState::TimeWait
     }
@@ -185,9 +190,12 @@ impl Connection {
                         .core
                         .time_wait_input(&segment.header, segment.payload.len());
                 } else {
-                    state
-                        .core
-                        .input(&segment.header, segment.options, segment.payload);
+                    state.core.input(
+                        &segment.header,
+                        segment.options,
+                        segment.payload,
+                        segment.storage,
+                    );
                 }
                 state.harvest();
             }
@@ -274,7 +282,7 @@ impl Connection {
     pub(crate) fn poll_receive(
         self: &Arc<Self>,
         context: &mut Context<'_>,
-    ) -> Poll<Result<Option<Vec<u8>>, ConnectionError>> {
+    ) -> Poll<Result<Option<bytes::Bytes>, ConnectionError>> {
         self.update(|state| {
             if state.admission == Admission::Accepted
                 && let Some(chunk) = state.core.received.next(state.received_fin || state.ended)
@@ -311,16 +319,25 @@ impl Connection {
         context: Option<&mut Context<'_>>,
         data: &[u8],
     ) -> Poll<Result<usize, ConnectionError>> {
-        if data.is_empty() {
+        self.send_with(context, data.len(), |core| core.write(data))
+    }
+
+    pub(crate) fn send_with(
+        self: &Arc<Self>,
+        context: Option<&mut Context<'_>>,
+        demand: usize,
+        write: impl FnOnce(&mut ControlBlock) -> usize,
+    ) -> Poll<Result<usize, ConnectionError>> {
+        if demand == 0 {
             return Poll::Ready(Ok(0));
         }
         self.update(|state| {
             if !state.is_writable() {
                 return Poll::Ready(Err(state.error()));
             }
-            let capacity = state.core.send_capacity(data.len());
+            let capacity = state.core.send_capacity(demand);
             let written = if context.is_none() || capacity.bytes >= capacity.threshold {
-                state.core.write(data)
+                write(&mut state.core)
             } else {
                 0
             };
@@ -365,6 +382,10 @@ impl Connection {
             Poll::Ready(Ok(Grant {
                 bytes,
                 segment_size: capacity.segment_size,
+                buffers: state
+                    .core
+                    .buffers
+                    .take_batch(capacity.segment_size, segments),
                 segments,
             }))
         })
@@ -486,6 +507,12 @@ impl Connection {
                     return;
                 }
             }
+            if matches!(&batch[..], [Publication::Output(_)]) {
+                if let Some(Publication::Output(packet)) = batch.pop() {
+                    self.stack.output_tcp_packet(&self.key, packet);
+                }
+                continue;
+            }
             let mut packets = Vec::new();
             for publication in batch.drain(..) {
                 if let Publication::Output(packet) = publication {
@@ -493,7 +520,7 @@ impl Connection {
                     continue;
                 }
                 if !packets.is_empty() {
-                    self.stack.output(mem::take(&mut packets));
+                    self.stack.output_tcp(&self.key, mem::take(&mut packets));
                 }
                 match publication {
                     Publication::Output(_) => {}
@@ -508,7 +535,7 @@ impl Connection {
                 }
             }
             if !packets.is_empty() {
-                self.stack.output(packets);
+                self.stack.output_tcp(&self.key, packets);
             }
         }
     }
@@ -595,7 +622,7 @@ impl State {
             self.failure = error;
         }
         self.ended = true;
-        self.core.release_growth();
+        // 正常关闭时仍可能有待重传的数据，由 purge 或 Drop 归还增长预算。
         if error.is_some() {
             self.admission = Admission::Rejected;
             self.core.received.clear();

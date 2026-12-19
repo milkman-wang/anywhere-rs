@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::Result;
 
@@ -17,6 +17,30 @@ pub trait ByteTransport: Send + Sync + 'static {
     fn send(&self, data: Bytes) -> impl Future<Output = Result<()>> + Send;
 
     fn receive(&self) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+
+    /// 向未完成的记录追加一次读取。needed 是本记录所需总长，reserve 是为跨界记录预留的尾部空间，直通流为 0。
+    /// 分层传输可以返回任意大小的块，裸 TCP 可直接填充尚未共享的尾部。
+    fn receive_buffered(
+        &self,
+        buffer: &mut BytesMut,
+        _needed: usize,
+        _reserve: usize,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async move {
+            let Some(data) = self.receive().await? else {
+                return Ok(false);
+            };
+            if data.is_empty() {
+                return Ok(false);
+            }
+            if buffer.is_empty() {
+                *buffer = BytesMut::from(data);
+            } else {
+                buffer.extend_from_slice(&data);
+            }
+            Ok(true)
+        }
+    }
 
     fn send_direct(&self, data: Bytes) -> impl Future<Output = Result<()>> + Send {
         self.send(data)
@@ -38,6 +62,12 @@ trait ErasedByteTransport: Send + Sync {
     fn send_now(&self, data: &[u8]) -> bool;
     fn send(&self, data: Bytes) -> BoxFuture<'_, Result<()>>;
     fn receive(&self) -> BoxFuture<'_, Result<Option<Bytes>>>;
+    fn receive_buffered<'a>(
+        &'a self,
+        buffer: &'a mut BytesMut,
+        needed: usize,
+        reserve: usize,
+    ) -> BoxFuture<'a, Result<bool>>;
     fn send_direct(&self, data: Bytes) -> BoxFuture<'_, Result<()>>;
     fn receive_direct(&self) -> BoxFuture<'_, Result<Option<Bytes>>>;
     fn cancel(&self);
@@ -54,6 +84,17 @@ impl<T: ByteTransport> ErasedByteTransport for T {
 
     fn receive(&self) -> BoxFuture<'_, Result<Option<Bytes>>> {
         Box::pin(ByteTransport::receive(self))
+    }
+
+    fn receive_buffered<'a>(
+        &'a self,
+        buffer: &'a mut BytesMut,
+        needed: usize,
+        reserve: usize,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(ByteTransport::receive_buffered(
+            self, buffer, needed, reserve,
+        ))
     }
 
     fn send_direct(&self, data: Bytes) -> BoxFuture<'_, Result<()>> {
@@ -93,6 +134,15 @@ impl ByteTransport for AnyByteTransport {
 
     fn receive(&self) -> impl Future<Output = Result<Option<Bytes>>> + Send {
         self.0.receive()
+    }
+
+    async fn receive_buffered(
+        &self,
+        buffer: &mut BytesMut,
+        needed: usize,
+        reserve: usize,
+    ) -> Result<bool> {
+        self.0.receive_buffered(buffer, needed, reserve).await
     }
 
     fn send_direct(&self, data: Bytes) -> impl Future<Output = Result<()>> + Send {

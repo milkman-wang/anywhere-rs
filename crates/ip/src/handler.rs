@@ -12,6 +12,15 @@ pub enum Verdict {
 pub trait Handler: Send + Sync + 'static {
     fn output(&self, packets: Vec<OutboundPacket>);
 
+    /// 同一 TCP 连接的批次总是携带相同的分片编号。
+    fn output_tcp(&self, _shard: usize, packets: Vec<OutboundPacket>) {
+        self.output(packets);
+    }
+
+    fn output_tcp_packet(&self, shard: usize, packet: OutboundPacket) {
+        self.output_tcp(shard, vec![packet]);
+    }
+
     fn accept(&self, connection: PendingConnection);
 
     fn datagrams(&self, datagrams: Vec<InboundDatagram>);
@@ -28,6 +37,14 @@ pub trait Handler: Send + Sync + 'static {
 impl<H: Handler + ?Sized> Handler for Arc<H> {
     fn output(&self, packets: Vec<OutboundPacket>) {
         (**self).output(packets);
+    }
+
+    fn output_tcp(&self, shard: usize, packets: Vec<OutboundPacket>) {
+        (**self).output_tcp(shard, packets);
+    }
+
+    fn output_tcp_packet(&self, shard: usize, packet: OutboundPacket) {
+        (**self).output_tcp_packet(shard, packet);
     }
 
     fn accept(&self, connection: PendingConnection) {

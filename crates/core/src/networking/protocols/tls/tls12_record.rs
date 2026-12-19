@@ -1,3 +1,5 @@
+use bytes::{Buf, Bytes, BytesMut};
+
 use super::key_derivation::{IV_LEN, record_nonce};
 use super::record_connection::{MAX_RECORD_PLAINTEXT, RECORD_HEADER_LEN, record_error};
 use super::tls12_key_derivation::{Tls12CipherSuite, Tls12Protection};
@@ -89,8 +91,7 @@ fn open_cbc(
     sequence: u64,
     header: &[u8],
     body: &[u8],
-    output: &mut Vec<u8>,
-) -> Result<()> {
+) -> Result<BytesMut> {
     let mac_len = mac.output_len();
     if body.len() < BLOCK_LEN + (mac_len + 1).next_multiple_of(BLOCK_LEN) {
         return Err(record_error(TlsRecordError::CiphertextTooShort));
@@ -125,8 +126,8 @@ fn open_cbc(
     if authentic != 1 {
         return Err(record_error(TlsRecordError::MacVerificationFailed));
     }
-    output.extend_from_slice(content);
-    Ok(())
+    plaintext.truncate(content_len);
+    Ok(BytesMut::from(Bytes::from(plaintext)))
 }
 
 impl Tls12Direction {
@@ -225,41 +226,38 @@ impl Tls12Direction {
         }
     }
 
-    pub(super) fn open(&mut self, header: &[u8], body: &[u8], output: &mut Vec<u8>) -> Result<()> {
-        let start = output.len();
+    pub(super) fn open(&mut self, header: &[u8], body: &mut BytesMut) -> Result<()> {
         let sequence = self.sequence;
-        match &mut self.protection {
+        let (aead, nonce) = match &mut self.protection {
             Protection::AesGcm { aead, salt } => {
-                let Some(length) = body.len().checked_sub(EXPLICIT_NONCE_LEN + TAG_LEN) else {
+                let Some(explicit) = body.get(..EXPLICIT_NONCE_LEN) else {
                     return Err(record_error(TlsRecordError::CiphertextTooShort));
                 };
-                let (explicit, sealed) = body.split_at(EXPLICIT_NONCE_LEN);
-                aead.open_append(
-                    &gcm_nonce(salt, explicit),
-                    &pseudo_header(sequence, header[0], RECORD_VERSION, length),
-                    sealed,
-                    output,
-                )
-                .map_err(|_| record_error(TlsRecordError::AuthenticationFailed))?;
+                let nonce = gcm_nonce(salt, explicit);
+                body.advance(EXPLICIT_NONCE_LEN);
+                (Some(aead), nonce)
             }
-            Protection::ChaCha20Poly1305 { aead, iv } => {
-                let Some(length) = body.len().checked_sub(TAG_LEN) else {
-                    return Err(record_error(TlsRecordError::CiphertextTooShort));
-                };
-                aead.open_append(
-                    &record_nonce(iv, sequence),
-                    &pseudo_header(sequence, header[0], RECORD_VERSION, length),
-                    body,
-                    output,
-                )
-                .map_err(|_| record_error(TlsRecordError::AuthenticationFailed))?;
-            }
+            Protection::ChaCha20Poly1305 { aead, iv } => (Some(aead), record_nonce(iv, sequence)),
             Protection::AesCbc { key, mac_key, mac } => {
-                open_cbc(key, mac_key, *mac, sequence, header, body, output)?;
+                *body = open_cbc(key, mac_key, *mac, sequence, header, body)?;
+                (None, [0; IV_LEN])
             }
+        };
+        if let Some(aead) = aead {
+            let Some(length) = body.len().checked_sub(TAG_LEN) else {
+                return Err(record_error(TlsRecordError::CiphertextTooShort));
+            };
+            let (plaintext, tag) = body.split_at_mut(length);
+            aead.open_in_place(
+                &nonce,
+                &pseudo_header(sequence, header[0], RECORD_VERSION, length),
+                plaintext,
+                tag,
+            )
+            .map_err(|_| record_error(TlsRecordError::AuthenticationFailed))?;
+            body.truncate(length);
         }
-        if output.len() - start > MAX_RECORD_PLAINTEXT {
-            output.truncate(start);
+        if body.len() > MAX_RECORD_PLAINTEXT {
             return Err(record_error(TlsRecordError::Malformed {
                 detail: "record plaintext exceeds the limit".into(),
             }));

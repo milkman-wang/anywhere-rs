@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 
 use super::key_derivation::{
     IV_LEN, Tls13CipherSuite, export_keying_material, next_traffic_secret, record_nonce,
@@ -11,7 +11,7 @@ use super::tls12_key_derivation::Tls12CipherSuite;
 use super::tls12_record::Tls12Direction;
 use crate::crypto::aead::{Aead, TAG_LEN};
 use crate::models::TlsVersion;
-use crate::networking::transport::ByteTransport;
+use crate::networking::transport::{ByteTransport, MAX_RECEIVE_LEN};
 use crate::{AnywhereError, Error, Result, TlsError, TlsRecordError};
 
 pub(super) const CONTENT_CHANGE_CIPHER_SPEC: u8 = 0x14;
@@ -87,33 +87,28 @@ impl Direction {
         Ok(())
     }
 
-    pub(super) fn open(
-        &mut self,
-        header: &[u8],
-        sealed: &[u8],
-        output: &mut Vec<u8>,
-    ) -> Result<u8> {
+    pub(super) fn open(&mut self, header: &[u8], sealed: &mut BytesMut) -> Result<u8> {
         if sealed.len() < TAG_LEN + 1 {
             return Err(record_error(TlsRecordError::CiphertextTooShort));
         }
-        let start = output.len();
+        let length = sealed.len() - TAG_LEN;
+        let (plaintext, tag) = sealed.split_at_mut(length);
         self.aead
-            .open_append(
+            .open_in_place(
                 &record_nonce(&self.iv, self.sequence),
                 header,
-                sealed,
-                output,
+                plaintext,
+                tag,
             )
             .map_err(|_| record_error(TlsRecordError::AuthenticationFailed))?;
         self.sequence += 1;
-        while output.len() > start {
-            match output.pop() {
-                Some(0) => {}
-                Some(content_type) => return Ok(content_type),
-                None => break,
-            }
-        }
-        Err(record_error(TlsRecordError::MissingContentType))
+        let end = plaintext
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .ok_or_else(|| record_error(TlsRecordError::MissingContentType))?;
+        let content_type = plaintext[end];
+        sealed.truncate(end);
+        Ok(content_type)
     }
 }
 
@@ -137,22 +132,19 @@ impl Protection {
         }
     }
 
-    fn open(&mut self, header: &[u8], body: &[u8], output: &mut Vec<u8>) -> Result<Option<u8>> {
+    fn open(&mut self, header: &[u8], body: &mut BytesMut) -> Result<Option<u8>> {
         let content_type = header[0];
         match (self, content_type) {
             (Self::Tls13(_), CONTENT_CHANGE_CIPHER_SPEC) => Ok(None),
             (Self::Tls13(direction), CONTENT_APPLICATION_DATA) => {
-                direction.open(header, body, output).map(Some)
+                direction.open(header, body).map(Some)
             }
-            (Self::Tls13(_), CONTENT_ALERT) => {
-                output.extend_from_slice(body);
-                Ok(Some(CONTENT_ALERT))
-            }
+            (Self::Tls13(_), CONTENT_ALERT) => Ok(Some(CONTENT_ALERT)),
             (
                 Self::Tls12(direction),
                 CONTENT_APPLICATION_DATA | CONTENT_ALERT | CONTENT_HANDSHAKE,
             ) => {
-                direction.open(header, body, output)?;
+                direction.open(header, body)?;
                 Ok(Some(content_type))
             }
             (_, other) => Err(record_error(TlsRecordError::Malformed {
@@ -170,7 +162,6 @@ enum Suite {
 
 struct Ingress {
     protection: Protection,
-    single_record: bool,
     buffer: BytesMut,
     post_handshake: Vec<u8>,
     closed: bool,
@@ -179,7 +170,7 @@ struct Ingress {
 
 enum Progress {
     Data(Bytes),
-    NeedMore,
+    NeedMore(usize),
     Closed,
 }
 
@@ -196,13 +187,9 @@ impl Ingress {
     }
 
     fn advance(&mut self, key_update_requested: &AtomicBool) -> Result<Progress> {
-        if self.closed {
-            return Ok(Progress::Closed);
-        }
-        let mut output = Vec::new();
         while !self.closed {
-            let Some(header) = self.buffer.get(..RECORD_HEADER_LEN) else {
-                break;
+            let Some(&header) = self.buffer.first_chunk::<RECORD_HEADER_LEN>() else {
+                return Ok(Progress::NeedMore(RECORD_HEADER_LEN));
             };
             let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
             if length > MAX_RECORD_CIPHERTEXT {
@@ -210,48 +197,33 @@ impl Ingress {
                     detail: format!("record of {length} bytes exceeds the limit"),
                 }));
             }
-            if self.buffer.len() < RECORD_HEADER_LEN + length {
-                break;
+            let total = RECORD_HEADER_LEN + length;
+            if self.buffer.len() < total {
+                return Ok(Progress::NeedMore(total));
             }
-            let record = self.buffer.split_to(RECORD_HEADER_LEN + length);
-            let (header, body) = record.split_at(RECORD_HEADER_LEN);
-            if output.capacity() == 0 {
-                output.reserve_exact(if self.single_record {
-                    length
-                } else {
-                    length + self.buffer.len()
-                });
-            }
-            let start = output.len();
-            match self.protection.open(header, body, &mut output)? {
-                None | Some(CONTENT_APPLICATION_DATA) => {}
+            let mut body = self.buffer.split_to(total);
+            body.advance(RECORD_HEADER_LEN);
+            match self.protection.open(&header, &mut body)? {
+                None => {}
+                Some(CONTENT_APPLICATION_DATA) => {
+                    // Vision 可能在此记录结束时切到直通，不能预先解密下一段。
+                    if !body.is_empty() {
+                        return Ok(Progress::Data(body.freeze()));
+                    }
+                }
                 Some(CONTENT_HANDSHAKE) => {
-                    self.post_handshake.extend_from_slice(&output[start..]);
-                    output.truncate(start);
+                    self.post_handshake.extend_from_slice(&body);
                     self.handle_post_handshake(key_update_requested)?;
                 }
-                Some(CONTENT_ALERT) => {
-                    let alert = output.split_off(start);
-                    self.handle_alert(&alert)?;
-                }
+                Some(CONTENT_ALERT) => self.handle_alert(&body)?,
                 Some(other) => {
                     return Err(record_error(TlsRecordError::Malformed {
                         detail: format!("unexpected inner content type {other}"),
                     }));
                 }
             }
-            if self.single_record && !output.is_empty() {
-                break;
-            }
         }
-        if !output.is_empty() {
-            return Ok(Progress::Data(Bytes::from(output)));
-        }
-        Ok(if self.closed {
-            Progress::Closed
-        } else {
-            Progress::NeedMore
-        })
+        Ok(Progress::Closed)
     }
 
     fn handle_alert(&mut self, alert: &[u8]) -> Result<()> {
@@ -298,7 +270,7 @@ pub struct TlsRecordConnection<T> {
     exporter_master_secret: Vec<u8>,
     send_turn: tokio::sync::Mutex<()>,
     egress: Mutex<Protection>,
-    ingress: Mutex<Ingress>,
+    ingress: tokio::sync::Mutex<Ingress>,
     key_update_requested: AtomicBool,
 }
 
@@ -370,9 +342,8 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
             exporter_master_secret,
             send_turn: tokio::sync::Mutex::new(()),
             egress: Mutex::new(egress),
-            ingress: Mutex::new(Ingress {
+            ingress: tokio::sync::Mutex::new(Ingress {
                 protection: ingress,
-                single_record: false,
                 buffer: BytesMut::from(received),
                 post_handshake: Vec::new(),
                 closed: false,
@@ -380,14 +351,6 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
             }),
             key_update_requested: AtomicBool::new(false),
         }
-    }
-
-    pub(in crate::networking::protocols) fn with_single_record_reads(mut self) -> Self {
-        self.ingress
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .single_record = true;
-        self
     }
 
     pub fn version(&self) -> TlsVersion {
@@ -425,14 +388,21 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
     }
 
     pub async fn receive_raw(&self) -> Result<Option<Bytes>> {
-        let buffered = {
-            let mut ingress = self.ingress.lock().unwrap_or_else(PoisonError::into_inner);
-            (!ingress.buffer.is_empty()).then(|| ingress.buffer.split().freeze())
-        };
-        match buffered {
-            Some(data) => Ok(Some(data)),
-            None => self.transport.receive().await,
+        let mut ingress = self.ingress.lock().await;
+        if ingress.buffer.is_empty() {
+            if !cfg!(target_os = "linux") {
+                return self.transport.receive().await;
+            }
+            // Vision 直通时每个字节都是合法边界。短读也直接交出前缀，继续用空闲尾部。
+            if !self
+                .transport
+                .receive_buffered(&mut ingress.buffer, 1, 0)
+                .await?
+            {
+                return Ok(None);
+            }
         }
+        Ok(Some(ingress.buffer.split().freeze()))
     }
 
     fn seal_records(&self, data: &[u8]) -> Result<Bytes> {
@@ -497,28 +467,28 @@ impl<T: ByteTransport> ByteTransport for TlsRecordConnection<T> {
     }
 
     async fn receive(&self) -> Result<Option<Bytes>> {
+        let mut ingress = self.ingress.lock().await;
         loop {
-            let progress = self
-                .ingress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .process(&self.key_update_requested)?;
+            let progress = ingress.process(&self.key_update_requested)?;
             if self.key_update_requested.swap(false, Ordering::SeqCst) {
                 self.update_keys(false).await?;
             }
-            match progress {
+            let needed = match progress {
                 Progress::Data(data) => return Ok(Some(data)),
                 Progress::Closed => return Ok(None),
-                Progress::NeedMore => {}
-            }
-            let Some(data) = self.transport.receive().await? else {
-                return Ok(None);
+                Progress::NeedMore(needed) => needed,
             };
-            self.ingress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .buffer
-                .extend_from_slice(&data);
+            // 128 KiB 能容纳六条满长记录并为跨界记录留足空间。
+            // 读满时恰好落在常规 AEAD 记录边界，避免为第七条再短读一次。
+            let reserve =
+                MAX_RECEIVE_LEN - 6 * (MAX_RECORD_PLAINTEXT + ingress.protection.overhead());
+            if !self
+                .transport
+                .receive_buffered(&mut ingress.buffer, needed, reserve)
+                .await?
+            {
+                return Ok(None);
+            }
         }
     }
 
@@ -526,11 +496,127 @@ impl<T: ByteTransport> ByteTransport for TlsRecordConnection<T> {
         if let Some(record) = self.close_notify() {
             self.transport.send_now(&record);
         }
-        self.ingress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .buffer
-            .clear();
+        if let Ok(mut ingress) = self.ingress.try_lock() {
+            ingress.buffer.clear();
+        }
         self.transport.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn direction() -> Direction {
+        Direction::new(Tls13CipherSuite::Aes128GcmSha256, vec![7; 32]).unwrap()
+    }
+
+    fn ingress(wire: &[u8]) -> Ingress {
+        Ingress {
+            protection: Protection::Tls13(direction()),
+            buffer: BytesMut::from(wire),
+            post_handshake: Vec::new(),
+            closed: false,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn tls13_rekey_fragmentation_shared_data_and_close() {
+        let mut tx = direction();
+        let mut wire = Vec::new();
+        tx.seal(&[HANDSHAKE_KEY_UPDATE, 0], CONTENT_HANDSHAKE, &mut wire)
+            .unwrap();
+        tx.seal(&[0, 1, 1], CONTENT_HANDSHAKE, &mut wire).unwrap();
+        tx.rekey().unwrap();
+        let start = wire.len() + RECORD_HEADER_LEN;
+        tx.seal(
+            &[42; MAX_RECORD_PLAINTEXT],
+            CONTENT_APPLICATION_DATA,
+            &mut wire,
+        )
+        .unwrap();
+        tx.seal(b"next", CONTENT_APPLICATION_DATA, &mut wire)
+            .unwrap();
+        tx.seal(&[1, ALERT_CLOSE_NOTIFY], CONTENT_ALERT, &mut wire)
+            .unwrap();
+        let update = AtomicBool::new(false);
+        let mut rx = ingress(&wire);
+        let base = rx.buffer.as_ptr();
+        let Progress::Data(first) = rx.process(&update).unwrap() else {
+            panic!()
+        };
+        assert_eq!(first.as_ptr(), base.wrapping_add(start));
+        assert!(update.load(Ordering::Relaxed));
+        let Progress::Data(second) = rx.process(&update).unwrap() else {
+            panic!()
+        };
+        assert_eq!(&second[..], b"next");
+        assert!(matches!(rx.process(&update).unwrap(), Progress::Closed));
+        assert_eq!(&first[..], &[42; MAX_RECORD_PLAINTEXT]);
+
+        let mut rx = ingress(&[]);
+        let mut chunks = Vec::new();
+        for part in wire.chunks(113) {
+            rx.buffer.extend_from_slice(part);
+            while let Progress::Data(bytes) = rx.process(&update).unwrap() {
+                chunks.push(bytes);
+            }
+        }
+        assert_eq!(chunks, [first, second]);
+        assert!(rx.closed);
+    }
+
+    #[test]
+    fn tls13_leaves_direct_tail_intact_and_latches_authentication_error() {
+        let mut wire = Vec::new();
+        direction()
+            .seal(b"end", CONTENT_APPLICATION_DATA, &mut wire)
+            .unwrap();
+        let last = wire.len() - 1;
+        wire.extend_from_slice(b"raw bytes");
+        let update = AtomicBool::new(false);
+        let mut rx = ingress(&wire);
+        assert!(matches!(rx.process(&update), Ok(Progress::Data(_))));
+        assert_eq!(&rx.buffer[..], b"raw bytes");
+        wire[last] ^= 1;
+        let mut rx = ingress(&wire);
+        assert!(rx.process(&update).is_err());
+        rx.buffer.clear();
+        assert!(rx.process(&update).is_err());
+    }
+
+    #[test]
+    fn tls12_aead_views_and_cbc_round_trip() {
+        for (code, iv_len, offset) in [
+            (0xc02f, 4, Some(8)),
+            (0xcca8, 12, Some(0)),
+            (0xc027, 0, None),
+        ] {
+            let suite = Tls12CipherSuite::from_code(code).unwrap();
+            let new = || {
+                Tls12Direction::new(
+                    suite,
+                    &vec![3; suite.key_len()],
+                    &vec![4; iv_len],
+                    &vec![5; suite.mac_len()],
+                )
+                .unwrap()
+            };
+            let mut tx = new();
+            let mut rx = new();
+            for data in [&b"one"[..], &b"two"[..]] {
+                let mut wire = Vec::new();
+                tx.seal(data, CONTENT_APPLICATION_DATA, &mut wire).unwrap();
+                let (header, sealed) = wire.split_at(RECORD_HEADER_LEN);
+                let mut body = BytesMut::from(sealed);
+                let ptr = body.as_ptr();
+                rx.open(header, &mut body).unwrap();
+                assert_eq!(&body[..], data);
+                if let Some(skip) = offset {
+                    assert_eq!(body.as_ptr(), ptr.wrapping_add(skip));
+                }
+            }
+        }
     }
 }

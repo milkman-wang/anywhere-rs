@@ -74,7 +74,7 @@ impl PacketTemplate {
 
     pub(crate) fn control(&self, fields: &Fields<'_>) -> OutboundPacket {
         let length = self.header_len + tcp::HEADER_LEN + fields.options.encoded_len();
-        OutboundPacket::build(length, |packet| self.encode(packet, fields, 0, 0))
+        OutboundPacket::build(length, |packet| self.encode(packet, fields, 0, Some(0)))
     }
 
     pub(crate) fn encode(
@@ -82,7 +82,7 @@ impl PacketTemplate {
         packet: &mut [u8],
         fields: &Fields<'_>,
         payload_len: usize,
-        payload_sum: u16,
+        payload_sum: Option<u16>,
     ) {
         let header_len = self.header_len;
         let tcp_header_len = tcp::HEADER_LEN + fields.options.encoded_len();
@@ -109,6 +109,11 @@ impl PacketTemplate {
                 .options
                 .write(&mut segment[tcp::HEADER_LEN..tcp_header_len]);
         }
+        let Some(payload_sum) = payload_sum else {
+            let seed = checksum::fold(self.pseudo_sum + checksum::word(tcp_len));
+            segment[16..18].copy_from_slice(&seed.to_ne_bytes());
+            return;
+        };
         let header_sum = u64::from(checksum::sum(&segment[..tcp_header_len]));
         let checksum = checksum::finish(
             self.pseudo_sum + checksum::word(tcp_len) + header_sum + u64::from(payload_sum),

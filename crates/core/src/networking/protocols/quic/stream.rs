@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use anywhere_quic::StreamId;
 use bytes::{Bytes, BytesMut};
@@ -9,9 +9,61 @@ use super::{MAX_VARINT, QuicConnection, quic_error, stream_error};
 use crate::networking::transport::{ByteTransport, MAX_RECEIVE_LEN};
 use crate::{QuicError, Result};
 
+// 避免单个慢读流反复扩容并让小切片持有整个多 MiB 接收窗口。
+#[derive(Default)]
+pub(super) struct Inbox {
+    chunks: VecDeque<Bytes>,
+    tail: BytesMut,
+    len: usize,
+}
+
+impl Inbox {
+    pub fn push(&mut self, data: Bytes) {
+        self.len += data.len();
+        // 补洞后引擎已把连续数据重组成独立的大块，可直接入队。
+        // 超过交付上限的块仍分开存储，避免小切片长期占住整个接收窗口。
+        if (16 * 1024..=MAX_RECEIVE_LEN).contains(&data.len()) {
+            if !self.tail.is_empty() {
+                self.chunks
+                    .push_back(std::mem::take(&mut self.tail).freeze());
+            }
+            self.chunks.push_back(data);
+            return;
+        }
+        let mut data = &data[..];
+        while !data.is_empty() {
+            if self.tail.is_empty() {
+                self.tail = BytesMut::with_capacity(data.len().clamp(4096, MAX_RECEIVE_LEN));
+            }
+            let take = data.len().min(MAX_RECEIVE_LEN - self.tail.len());
+            // 32 包满批约 40–46 KiB。只在已有数据确实放不下时跳过
+            // 8、32 KiB 两档扩容，短读和慢读仍按实际到达量分配。
+            if cfg!(target_os = "linux") && self.tail.len() + take > self.tail.capacity() {
+                let target = (self.tail.capacity() * 4).min(MAX_RECEIVE_LEN);
+                self.tail.reserve(target - self.tail.len());
+            }
+            self.tail.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.tail.len() == MAX_RECEIVE_LEN {
+                self.chunks
+                    .push_back(std::mem::take(&mut self.tail).freeze());
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<Bytes> {
+        let chunk = self
+            .chunks
+            .pop_front()
+            .or_else(|| (!self.tail.is_empty()).then(|| std::mem::take(&mut self.tail).freeze()))?;
+        self.len -= chunk.len();
+        Some(chunk)
+    }
+}
+
 pub(super) struct StreamState {
     pub changed: Arc<Notify>,
-    pub buffer: BytesMut,
+    pub buffer: Inbox,
     pub eof: bool,
     pub finished: bool,
     pub read_error: Option<QuicError>,
@@ -22,7 +74,7 @@ impl StreamState {
     pub fn new(id: StreamId) -> Self {
         Self {
             changed: Arc::new(Notify::new()),
-            buffer: BytesMut::new(),
+            buffer: Inbox::default(),
             eof: id.is_unidirectional() && id.is_client_initiated(),
             finished: id.is_unidirectional() && id.is_server_initiated(),
             read_error: None,
@@ -76,7 +128,7 @@ impl QuicStream {
             .with(|session| {
                 let stream = self.state(session)?;
                 Ok((!stream.finished && stream.write_error.is_none())
-                    || ((!stream.eof || !stream.buffer.is_empty()) && stream.read_error.is_none()))
+                    || ((!stream.eof || stream.buffer.len != 0) && stream.read_error.is_none()))
             })
             .unwrap_or(false)
     }
@@ -139,9 +191,8 @@ impl QuicStream {
         shared
             .wait(&self.changed, |session| {
                 let stream = self.state(session)?;
-                if !stream.buffer.is_empty() {
-                    let length = stream.buffer.len().min(MAX_RECEIVE_LEN);
-                    let data = stream.buffer.split_to(length).freeze();
+                if let Some(data) = stream.buffer.pop() {
+                    let length = data.len();
                     if session.engine.extend_receive_window(self.id, length) {
                         session.wakeups.flush = true;
                     }
@@ -160,8 +211,8 @@ impl QuicStream {
         let code = code.min(MAX_VARINT);
         let _ = shared.with(|session| {
             let stream = self.state(session)?;
-            let unread = stream.buffer.len();
-            stream.buffer = BytesMut::new();
+            let unread = stream.buffer.len;
+            stream.buffer = Inbox::default();
             let reset = QuicError::StreamReset {
                 application_code: code,
             };
@@ -187,7 +238,7 @@ impl Drop for QuicStream {
             if let Some(stream) = session.streams.remove(&self.id) {
                 session
                     .engine
-                    .extend_receive_window(self.id, stream.buffer.len());
+                    .extend_receive_window(self.id, stream.buffer.len);
                 if !stream.finished && stream.write_error.is_none() {
                     let _ = session.engine.reset_stream(self.id, 0);
                 }
@@ -216,5 +267,64 @@ impl ByteTransport for QuicStream {
 
     fn cancel(&self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_batch_coalesces_without_reserving_a_window() {
+        let mut inbox = Inbox::default();
+        let mut grows = 0;
+        for i in 0..32 {
+            let before = inbox.tail.capacity();
+            inbox.push(Bytes::from(vec![i; 1400]));
+            grows += usize::from(inbox.tail.capacity() != before);
+            if i == 0 {
+                assert_eq!(inbox.tail.capacity(), 4096);
+            }
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(grows, 3);
+        }
+        let data = inbox.pop().unwrap();
+        assert_eq!(data.len(), 32 * 1400);
+        for (i, packet) in data.as_chunks::<1400>().0.iter().enumerate() {
+            assert!(packet.iter().all(|&byte| byte == i as u8));
+        }
+        assert_eq!(inbox.len, 0);
+    }
+
+    #[test]
+    fn reassembled_block_keeps_its_storage_between_short_reads() {
+        let mut inbox = Inbox::default();
+        let block = Bytes::from(vec![9; 32 * 1024]);
+        let start = block.as_ptr();
+        inbox.push(Bytes::from_static(b"ab"));
+        inbox.push(block);
+        inbox.push(Bytes::from_static(b"cd"));
+        assert_eq!(inbox.pop().unwrap(), &b"ab"[..]);
+        assert_eq!(inbox.pop().unwrap().as_ptr(), start);
+        assert_eq!(inbox.len, 2);
+        assert_eq!(inbox.pop().unwrap(), &b"cd"[..]);
+        assert!(inbox.pop().is_none());
+    }
+
+    #[test]
+    fn receive_chunks_keep_order_and_unread_credit() {
+        let mut inbox = Inbox::default();
+        inbox.push(Bytes::from_static(b"abc"));
+        inbox.push(vec![7; 2 * MAX_RECEIVE_LEN].into());
+        inbox.push(Bytes::new());
+        let first = inbox.pop().unwrap();
+        assert_eq!(&first[..3], b"abc");
+        assert_eq!(first.len(), MAX_RECEIVE_LEN);
+        assert_eq!(inbox.len, MAX_RECEIVE_LEN + 3);
+        assert_eq!(inbox.pop().unwrap().len(), MAX_RECEIVE_LEN);
+        assert_eq!(&inbox.pop().unwrap()[..], &[7; 3]);
+        assert_eq!(inbox.len, 0);
+        assert!(inbox.pop().is_none());
     }
 }

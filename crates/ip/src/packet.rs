@@ -1,19 +1,75 @@
-use std::{fmt, ops::Deref, sync::Arc};
+use bytes::Bytes;
+use std::{
+    fmt,
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone)]
-pub struct OutboundPacket {
-    buffer: Arc<[u8]>,
-    offset: usize,
-    len: usize,
+pub struct OutboundPacket(Storage);
+
+#[derive(Clone)]
+enum Storage {
+    Packet {
+        buffer: Arc<[u8]>,
+        offset: usize,
+        len: usize,
+    },
+    Tcp(Arc<Offload>),
+}
+
+struct Offload {
+    header: [u8; 60],
+    header_len: usize,
+    data: Bytes,
+    mss: u16,
+    contiguous: OnceLock<Vec<u8>>,
 }
 
 impl OutboundPacket {
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buffer[self.offset..self.offset + self.len]
+        match &self.0 {
+            Storage::Packet {
+                buffer,
+                offset,
+                len,
+            } => &buffer[*offset..*offset + *len],
+            Storage::Tcp(frame) => frame
+                .contiguous
+                .get_or_init(|| [&frame.header[..frame.header_len], &frame.data[..]].concat()),
+        }
     }
 
     pub fn is_ipv6(&self) -> bool {
-        self.as_bytes().first().is_some_and(|byte| byte >> 4 == 6)
+        match &self.0 {
+            Storage::Packet { .. } => self.as_bytes().first().is_some_and(|byte| byte >> 4 == 6),
+            Storage::Tcp(frame) => frame.header_len == 60,
+        }
+    }
+
+    /// 只在显式启用 TCP 卸载时返回。头部含部分校验和，最后一个值是分段大小。
+    pub fn tcp_offload(&self) -> Option<(&[u8], &[u8], u16)> {
+        match &self.0 {
+            Storage::Tcp(frame) => {
+                Some((&frame.header[..frame.header_len], &frame.data, frame.mss))
+            }
+            Storage::Packet { .. } => None,
+        }
+    }
+
+    pub fn packet_count(&self) -> usize {
+        self.tcp_offload()
+            .map_or(1, |(_, data, mss)| data.len().div_ceil(mss.into()))
+    }
+
+    pub(crate) fn offload(header: [u8; 60], header_len: usize, data: Bytes, mss: u16) -> Self {
+        Self(Storage::Tcp(Arc::new(Offload {
+            header,
+            header_len,
+            data,
+            mss,
+            contiguous: OnceLock::new(),
+        })))
     }
 
     pub(crate) fn build(len: usize, fill: impl FnOnce(&mut [u8])) -> Self {
@@ -25,11 +81,11 @@ impl OutboundPacket {
     }
 
     pub(crate) fn from_buffer(buffer: Arc<[u8]>, offset: usize, len: usize) -> Self {
-        Self {
+        Self(Storage::Packet {
             buffer,
             offset,
             len,
-        }
+        })
     }
 }
 
@@ -51,7 +107,7 @@ impl fmt::Debug for OutboundPacket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("OutboundPacket")
-            .field("len", &self.len)
+            .field("len", &self.len())
             .field("is_ipv6", &self.is_ipv6())
             .finish()
     }

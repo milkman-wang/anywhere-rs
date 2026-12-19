@@ -8,8 +8,8 @@ use tokio::time::Instant;
 
 use super::padding::Scheme;
 use super::protocol::{
-    ALERT, FIN, HEART_REQUEST, HEART_RESPONSE, PSH, SERVER_SETTINGS, SYN_ACK, UPDATE_PADDING,
-    frame, next_frame,
+    ALERT, FIN, Frames, HEART_REQUEST, HEART_RESPONSE, PSH, SERVER_SETTINGS, SYN_ACK,
+    UPDATE_PADDING, frame,
 };
 use super::stream::{Inbox, Stream};
 use super::{closed, error};
@@ -255,14 +255,14 @@ impl Drop for Session {
 }
 
 async fn read_loop(session: &Weak<Session>, transport: &AnyByteTransport) -> Error {
-    let mut buffer = BytesMut::new();
+    let mut frames = Frames::default();
     loop {
         match transport.receive().await {
-            Ok(Some(chunk)) if !chunk.is_empty() => buffer.extend_from_slice(&chunk),
+            Ok(Some(chunk)) if !chunk.is_empty() => frames.push(chunk),
             Ok(_) => return error(ProxyError::ConnectionClosed { detail: None }),
             Err(failure) => return failure,
         }
-        while let Some((command, id, data)) = next_frame(&mut buffer) {
+        while let Some((command, id, data)) = frames.next() {
             let Some(session) = session.upgrade() else {
                 return closed();
             };

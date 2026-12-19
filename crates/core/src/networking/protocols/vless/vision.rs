@@ -170,7 +170,7 @@ impl Writer {
 struct Reader {
     id: Option<Uuid>,
     phase: Phase,
-    buffer: BytesMut,
+    buffer: Bytes,
 }
 
 impl Reader {
@@ -178,12 +178,18 @@ impl Reader {
         if self.phase != Phase::Padded {
             return Ok(chunk);
         }
-        self.buffer.extend_from_slice(&chunk);
+        if self.buffer.is_empty() {
+            self.buffer = chunk;
+        } else {
+            let mut joined = BytesMut::from(std::mem::take(&mut self.buffer));
+            joined.extend_from_slice(&chunk);
+            self.buffer = joined.freeze();
+        }
         if let Some(id) = self.id {
             let common = self.buffer.len().min(16);
             if self.buffer[..common] != id.as_bytes()[..common] {
                 self.phase = Phase::Wrapped;
-                return Ok(self.buffer.split().freeze());
+                return Ok(std::mem::take(&mut self.buffer));
             }
             if self.buffer.len() < 16 {
                 return Ok(Bytes::new());
@@ -203,15 +209,24 @@ impl Reader {
             if self.buffer.len() < 5 + len + padding {
                 break;
             }
-            output.extend_from_slice(&self.buffer[5..5 + len]);
-            self.buffer.advance(5 + len + padding);
+            self.buffer.advance(5);
+            let data = self.buffer.split_to(len);
+            self.buffer.advance(padding);
             if command != CONTINUE {
                 self.phase = if command == DIRECT {
                     Phase::Direct
                 } else {
                     Phase::Wrapped
                 };
-                output.extend_from_slice(&self.buffer.split());
+            }
+            if self.buffer.is_empty() && output.is_empty() {
+                self.buffer = Bytes::new();
+                return Ok(data);
+            }
+            output.extend_from_slice(&data);
+            if command != CONTINUE {
+                output.extend_from_slice(&self.buffer);
+                self.buffer = Bytes::new();
                 break;
             }
         }
@@ -238,7 +253,7 @@ impl Vision {
             reader: AsyncMutex::new(Reader {
                 id: Some(id),
                 phase: Phase::Padded,
-                buffer: BytesMut::new(),
+                buffer: Bytes::new(),
             }),
             writer: AsyncMutex::new(Writer {
                 id: Some(id),
@@ -301,5 +316,38 @@ impl ProxyConnection for Vision {
 
     fn cancel(&self) {
         self.inner.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_block_shares_content_and_switches_at_the_boundary() {
+        let mut reader = Reader {
+            id: Some(Uuid::NIL),
+            phase: Phase::Padded,
+            buffer: Bytes::new(),
+        };
+        let mut input = vec![0; 16];
+        input.extend_from_slice(&[CONTINUE, 0, 2, 0, 1, 8, 9, 0]);
+        let ptr = input[21..].as_ptr();
+        let data = reader.decode(input.into()).unwrap();
+        assert_eq!(data.as_ptr(), ptr);
+        assert_eq!(&data[..], &[8, 9]);
+        assert!(
+            reader
+                .decode(Bytes::from_static(&[DIRECT, 0]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reader
+                .decode(Bytes::from_static(&[1, 0, 1, 3, 0, 4]))
+                .unwrap(),
+            &[3, 4][..]
+        );
+        assert!(reader.phase == Phase::Direct);
     }
 }

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::SocketAddr;
 
 use bytes::{Bytes, BytesMut};
 
@@ -10,7 +10,7 @@ use crate::{ProxyError, Result};
 
 pub(in crate::networking::protocols) struct Association {
     control: AnyProxyConnection,
-    peer: Option<IpAddr>,
+    peer: Option<SocketAddr>,
     pub port: u16,
     header: Vec<u8>,
 }
@@ -18,7 +18,7 @@ pub(in crate::networking::protocols) struct Association {
 impl Association {
     pub(super) fn new(
         control: AnyProxyConnection,
-        peer: Option<IpAddr>,
+        peer: Option<SocketAddr>,
         port: u16,
         destination: Vec<u8>,
     ) -> Self {
@@ -39,7 +39,7 @@ impl Association {
             (Some(peer), None) => Relay::Socket(
                 UdpTransport::connect(
                     dialer,
-                    &peer.to_string(),
+                    &crate::networking::transport::socket_host(peer),
                     self.port,
                     DialResolution::Proxies,
                 )

@@ -207,3 +207,64 @@ impl Gecko {
             .insert(id, info >> 4, count, data.slice(start..))
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn gro_delivers_individual_salts_and_gecko_fragments() {
+    use crate::networking::transport::{Dialer, SystemPlatform, UdpTransport};
+    use nix::sys::socket::{setsockopt, sockopt};
+    use tokio::net::UdpSocket;
+
+    for config in [
+        HysteriaObfuscation::Salamander {
+            password: "test".into(),
+        },
+        HysteriaObfuscation::Gecko {
+            password: "test".into(),
+            min_packet_size: 1024,
+            max_packet_size: 1024,
+        },
+    ] {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpTransport::connect_quic(
+            &Dialer::new(SystemPlatform),
+            "127.0.0.1",
+            peer.local_addr().unwrap().port(),
+        )
+        .await
+        .unwrap();
+        peer.connect(udp.diagnostics().local_addr).await.unwrap();
+        let codec = codec(&config).unwrap();
+        let original = [Bytes::from(vec![0xc1; 1200]), Bytes::from(vec![0xc2; 1200])];
+        let mut sealed = Vec::new();
+        for packet in &original {
+            codec.seal(packet.clone(), &mut sealed).unwrap();
+        }
+        let size = sealed[0].len();
+        assert!(sealed.iter().all(|d| d.len() == size));
+        if setsockopt(&peer, sockopt::UdpGsoSegment, &(size as i32)).is_ok() {
+            peer.send(&sealed.concat()).await.unwrap();
+        } else {
+            for packet in &sealed {
+                peer.send(packet).await.unwrap();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut decoded = Vec::new();
+            let mut received = 0;
+            while received < sealed.len() {
+                let mut packets = Vec::new();
+                udp.receive_batch(32, &mut packets).await.unwrap();
+                received += packets.len();
+                for packet in packets {
+                    if let Some(data) = codec.open(packet).unwrap() {
+                        decoded.push(data);
+                    }
+                }
+            }
+            assert_eq!(decoded, original);
+        })
+        .await
+        .unwrap();
+    }
+}

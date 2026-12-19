@@ -105,7 +105,12 @@ impl ReceiveBuffer {
     fn insert_pending(&mut self, offset: u64, data: &[u8]) {
         let mut start = offset;
         let mut remaining = data;
-        let mut index = self.pending.partition_point(|chunk| chunk.end() <= start);
+        // 有缺口时，后续新数据通常仍按偏移递增。只在补洞或重叠时二分。
+        let mut index = if self.pending.back().is_none_or(|last| last.end() <= start) {
+            self.pending.len()
+        } else {
+            self.pending.partition_point(|chunk| chunk.end() <= start)
+        };
         while !remaining.is_empty() {
             let Some(existing) = self.pending.get(index) else {
                 break;
@@ -152,5 +157,30 @@ impl ReceiveBuffer {
         self.read_offset = self.discarded.first_missing_from(self.read_offset);
         self.discarded.remove_below(self.read_offset);
         self.read_offset - previous
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retransmission_overlaps_multiple_runs_and_delivers_once() {
+        let source = Bytes::from((0..200_000).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let mut buffer = ReceiveBuffer::default();
+        let mut feed =
+            |start: usize, end: usize| buffer.receive(start as u64, &source[start..end], &source);
+        assert!(feed(8192, 9000).is_none());
+        assert!(feed(12000, 16000).is_none());
+        assert!(feed(8500, 13500).is_none());
+        assert!(feed(8200, 8700).is_none());
+        for start in (16000..source.len()).step_by(1300) {
+            assert!(feed(start, (start + 1300).min(source.len())).is_none());
+        }
+        assert_eq!(feed(0, 4000).unwrap(), source.slice(..4000));
+        assert_eq!(feed(3500, 10000).unwrap(), source.slice(4000..));
+        assert!(feed(0, 8192).is_none());
+        assert_eq!(buffer.read_offset(), source.len() as u64);
+        assert!(buffer.pending.is_empty());
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,7 +15,9 @@ const HIGH_WATER: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Queue {
-    data: BytesMut,
+    data: VecDeque<Bytes>,
+    buffered: usize,
+    blocked: bool,
     end: Option<Result<()>>,
 }
 
@@ -43,11 +46,16 @@ impl Inbox {
                 if queue.end.is_some() {
                     return;
                 }
-                if queue.data.len() + bytes.len() <= HIGH_WATER {
-                    queue.data.extend_from_slice(&bytes);
-                    self.readable.notify_one();
+                if queue.buffered + bytes.len() <= HIGH_WATER && queue.data.len() < 128 {
+                    let empty = queue.data.is_empty();
+                    queue.buffered += bytes.len();
+                    queue.data.push_back(bytes);
+                    if empty {
+                        self.readable.notify_one();
+                    }
                     return;
                 }
+                queue.blocked = true;
             }
             self.writable.notified().await;
         }
@@ -57,9 +65,11 @@ impl Inbox {
         loop {
             {
                 let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                if !queue.data.is_empty() {
-                    let data = queue.data.split().freeze();
-                    self.writable.notify_one();
+                if let Some(data) = queue.data.pop_front() {
+                    queue.buffered -= data.len();
+                    if std::mem::take(&mut queue.blocked) {
+                        self.writable.notify_one();
+                    }
                     return Ok(Some(data));
                 }
                 if let Some(result) = &queue.end {
@@ -195,5 +205,31 @@ impl Drop for Stream {
         } else {
             self.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn inbox_shares_payload_and_releases_credit_before_eof() {
+        let inbox = Inbox::default();
+        let block = Bytes::from(vec![1; HIGH_WATER - 1]);
+        inbox.deliver(block.clone()).await;
+        let pending = inbox.deliver(Bytes::from_static(b"ab"));
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            inbox.receive().await.unwrap().unwrap().as_ptr(),
+            block.as_ptr()
+        );
+        pending.await;
+        inbox.finish(Ok(()));
+        assert_eq!(inbox.receive().await.unwrap().unwrap(), &b"ab"[..]);
+        assert!(inbox.receive().await.unwrap().is_none());
     }
 }

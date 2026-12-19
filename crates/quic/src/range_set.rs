@@ -66,6 +66,13 @@ impl RangeSet {
     }
 
     pub(crate) fn insert_value(&mut self, value: u64) {
+        // 正常顺序收包时，去重表和 ACK 表都只需扩展最后一个区间。
+        if let Some(last) = self.ranges.last_mut()
+            && last.end == value
+        {
+            last.end = value.saturating_add(1);
+            return;
+        }
         self.insert(value..value.saturating_add(1));
     }
 

@@ -14,5 +14,16 @@ rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
-[lints]
-workspace = true
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1", features = ["no_thp"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["net", "socket"] }
+
+# 仅 Linux 命令入口的 TUN ioctl 局部放行，库仍 forbid。
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

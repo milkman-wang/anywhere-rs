@@ -16,7 +16,7 @@ use crate::networking::protocols::http2;
 use crate::networking::protocols::tls::{TlsClient, TlsRecordConnection};
 use crate::networking::transport::{
     AnyByteTransport, ByteTransport, DatagramTransport, DialResolution, Dialer, TcpTransport,
-    UdpTransport,
+    UdpTransport, socket_host,
 };
 use crate::{AnywhereError, DnsError, Error, Result};
 
@@ -154,7 +154,7 @@ fn doh_uri(url: &str) -> Option<Uri> {
 }
 
 async fn udp(dialer: &Dialer, addr: SocketAddr, packet: Bytes) -> Result<Bytes> {
-    let host = addr.ip().to_string();
+    let host = socket_host(addr);
     let socket = UdpTransport::connect(dialer, &host, addr.port(), DialResolution::System).await?;
     socket.send(packet.clone()).await?;
     loop {

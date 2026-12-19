@@ -16,6 +16,7 @@ struct Queue {
     generation: u64,
     packets: VecDeque<OutboundPacket>,
     capacity: usize,
+    used: usize,
     closed: bool,
 }
 
@@ -34,10 +35,16 @@ impl std::ops::Deref for Output {
 }
 
 #[derive(Debug)]
-pub(crate) struct Channel {
+struct Lane {
     queue: Mutex<Queue>,
     ready: Notify,
     space: Notify,
+}
+
+#[derive(Debug)]
+pub(crate) struct Channel {
+    pub tcp_offload: bool,
+    lanes: Vec<Lane>,
     pub stats: Counters,
     pub journal: Journal,
     pub metrics: ConnectionMetrics,
@@ -47,18 +54,24 @@ pub(crate) struct Channel {
 }
 
 impl Output {
-    pub fn new(capacity: usize) -> Arc<Self> {
+    pub fn new(capacity: usize, writers: usize, tcp_offload: bool) -> Arc<Self> {
         Arc::new(Self {
             generation: 0,
             shared: Arc::new(Channel {
-                queue: Mutex::new(Queue {
-                    generation: 0,
-                    packets: VecDeque::new(),
-                    capacity,
-                    closed: false,
-                }),
-                ready: Notify::new(),
-                space: Notify::new(),
+                tcp_offload,
+                lanes: (0..writers)
+                    .map(|index| Lane {
+                        queue: Mutex::new(Queue {
+                            generation: 0,
+                            packets: VecDeque::new(),
+                            used: 0,
+                            capacity: capacity / writers + usize::from(index < capacity % writers),
+                            closed: false,
+                        }),
+                        ready: Notify::new(),
+                        space: Notify::new(),
+                    })
+                    .collect(),
                 stats: Counters::default(),
                 journal: Journal::default(),
                 metrics: ConnectionMetrics::default(),
@@ -76,60 +89,83 @@ impl Output {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn writer_count(&self) -> usize {
+        self.lanes.len()
+    }
+
+    fn lane(&self, shard: usize) -> &Lane {
+        &self.lanes[shard % self.lanes.len()]
     }
 
     pub fn backlog(&self) -> usize {
-        self.lock().packets.len()
+        self.lanes.iter().map(|lane| lane.lock().used).sum()
     }
 
     pub fn reset(&self, capacity: usize) {
-        let mut queue = self.lock();
-        queue.packets.clear();
-        queue.generation = self.generation;
-        queue.capacity = capacity;
-        drop(queue);
-        self.space.notify_waiters();
+        let writers = self.lanes.len();
+        for (index, lane) in self.lanes.iter().enumerate() {
+            let mut queue = lane.lock();
+            queue.packets.clear();
+            queue.used = 0;
+            queue.generation = self.generation;
+            queue.capacity = capacity / writers + usize::from(index < capacity % writers);
+            drop(queue);
+            lane.space.notify_waiters();
+        }
     }
 
     pub fn close(&self) {
-        let mut queue = self.lock();
-        queue.closed = true;
-        queue.packets.clear();
-        drop(queue);
-        self.ready.notify_one();
-        self.space.notify_waiters();
+        for lane in &self.lanes {
+            let mut queue = lane.lock();
+            queue.closed = true;
+            queue.packets.clear();
+            queue.used = 0;
+            drop(queue);
+            lane.ready.notify_one();
+            lane.space.notify_waiters();
+        }
     }
 
     pub fn push(&self, packets: Vec<OutboundPacket>) {
-        let mut queue = self.lock();
+        self.push_to(0, packets);
+    }
+
+    pub fn push_to(&self, shard: usize, packets: impl IntoIterator<Item = OutboundPacket>) {
+        let lane = self.lane(shard);
+        let mut queue = lane.lock();
         if queue.closed || queue.generation != self.generation {
             return;
         }
-        let room = queue.capacity - queue.packets.len();
-        if packets.len() > room {
-            self.stats
-                .dropped_output
-                .fetch_add((packets.len() - room) as u64, Relaxed);
-        }
         let empty = queue.packets.is_empty();
-        queue.packets.extend(packets.into_iter().take(room));
+        let mut dropped = 0;
+        for packet in packets {
+            let count = packet.packet_count();
+            if dropped != 0 || count > queue.capacity - queue.used {
+                dropped += count;
+                continue;
+            }
+            queue.used += count;
+            queue.packets.push_back(packet);
+        }
+        if dropped != 0 {
+            self.stats.dropped_output.fetch_add(dropped as u64, Relaxed);
+        }
         drop(queue);
         if empty {
-            self.ready.notify_one();
+            lane.ready.notify_one();
         }
     }
 
-    pub async fn room(&self) -> usize {
+    pub async fn room(&self, shard: usize) -> usize {
+        let lane = self.lane(shard);
         loop {
-            let space = self.space.notified();
+            let space = lane.space.notified();
             {
-                let queue = self.lock();
+                let queue = lane.lock();
                 if queue.closed || queue.generation != self.generation {
                     return 0;
                 }
-                let room = queue.capacity - queue.packets.len();
+                let room = queue.capacity - queue.used;
                 if room > 0 {
                     return room;
                 }
@@ -140,19 +176,21 @@ impl Output {
     }
 
     pub async fn send(&self, packet: OutboundPacket) -> bool {
+        let lane = self.lane(0);
         loop {
-            let space = self.space.notified();
+            let space = lane.space.notified();
             {
-                let mut queue = self.lock();
+                let mut queue = lane.lock();
                 if queue.closed || queue.generation != self.generation {
                     return false;
                 }
-                if queue.packets.len() < queue.capacity {
+                if packet.packet_count() <= queue.capacity - queue.used {
+                    queue.used += packet.packet_count();
                     let empty = queue.packets.is_empty();
                     queue.packets.push_back(packet);
                     drop(queue);
                     if empty {
-                        self.ready.notify_one();
+                        lane.ready.notify_one();
                     }
                     return true;
                 }
@@ -163,38 +201,62 @@ impl Output {
     }
 }
 
+impl Queue {
+    fn pop(&mut self) -> Option<OutboundPacket> {
+        let packet = self.packets.pop_front()?;
+        self.used -= packet.packet_count();
+        Some(packet)
+    }
+}
+
+impl Lane {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Debug)]
-pub struct PacketReceiver(pub(crate) Arc<Output>);
+pub struct PacketReceiver(pub(crate) Arc<Output>, pub(crate) usize);
 
 impl PacketReceiver {
     pub async fn recv(&mut self) -> Option<OutboundPacket> {
-        self.drain(VecDeque::pop_front).await.flatten()
+        self.drain(Queue::pop).await.flatten()
     }
 
     pub async fn recv_batch(&mut self, limit: usize) -> Vec<OutboundPacket> {
-        self.drain(|packets| {
-            let count = limit.max(1).min(packets.len());
-            packets.drain(..count).collect()
+        self.drain(|queue| {
+            std::iter::from_fn(|| queue.pop())
+                .take(limit.max(1))
+                .collect()
         })
         .await
         .unwrap_or_default()
     }
 
-    async fn drain<T>(
+    pub async fn recv_into(
         &mut self,
-        take: impl FnOnce(&mut VecDeque<OutboundPacket>) -> T,
-    ) -> Option<T> {
+        pending: &mut VecDeque<OutboundPacket>,
+        limit: usize,
+    ) -> bool {
+        self.drain(|queue| {
+            pending.extend(std::iter::from_fn(|| queue.pop()).take(limit.max(1)));
+        })
+        .await
+        .is_some()
+    }
+
+    async fn drain<T>(&mut self, take: impl FnOnce(&mut Queue) -> T) -> Option<T> {
+        let lane = &self.0.lanes[self.1];
         loop {
             {
-                let mut queue = self.0.lock();
-                let before = queue.packets.len();
+                let mut queue = lane.lock();
+                let before = queue.used;
                 if before != 0 {
-                    let result = take(&mut queue.packets);
-                    let wake =
-                        before > queue.capacity / 2 && queue.packets.len() <= queue.capacity / 2;
+                    let result = take(&mut queue);
+                    let wake = before > queue.capacity / 2 && queue.used <= queue.capacity / 2;
                     drop(queue);
                     if wake {
-                        self.0.space.notify_waiters();
+                        lane.space.notify_waiters();
                     }
                     return Some(result);
                 }
@@ -202,7 +264,7 @@ impl PacketReceiver {
                     return None;
                 }
             }
-            self.0.ready.notified().await;
+            lane.ready.notified().await;
         }
     }
 }
@@ -210,5 +272,115 @@ impl PacketReceiver {
 impl Drop for PacketReceiver {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(value: u8) -> OutboundPacket {
+        OutboundPacket::datagram(
+            &[value],
+            "10.0.0.1:53".parse().unwrap(),
+            "10.0.0.2:1000".parse().unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn offload_charges_wire_segments_and_shares_upload() {
+        use anywhere_ip::{Config, Handler, InboundDatagram, PendingConnection, Stack};
+        use std::sync::mpsc;
+
+        struct Sink(Arc<Output>, mpsc::Sender<PendingConnection>);
+        impl Handler for Sink {
+            fn output(&self, packets: Vec<OutboundPacket>) {
+                self.0.push(packets);
+            }
+            fn accept(&self, connection: PendingConnection) {
+                self.1.send(connection).unwrap();
+            }
+            fn datagrams(&self, _: Vec<InboundDatagram>) {
+                unreachable!()
+            }
+        }
+
+        let out = Output::new(4, 1, true);
+        let mut rx = PacketReceiver(out.clone(), 0);
+        let (tx, accepted) = mpsc::channel();
+        let stack = Stack::new(Config::default(), Sink(out.clone(), tx));
+        let mut packet = vec![0; 44];
+        packet[0] = 0x45;
+        packet[3] = 44;
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..20].copy_from_slice(&[10, 0, 0, 2, 10, 0, 0, 3]);
+        packet[20..24].copy_from_slice(&[4, 0, 0, 80]);
+        packet[32..36].copy_from_slice(&[0x60, 2, 0xff, 0xff]);
+        packet[40..44].copy_from_slice(&[2, 4, 5, 180]);
+        stack.input(&packet);
+        let reply = rx.recv().await.unwrap();
+        let seq = u32::from_be_bytes(reply[24..28].try_into().unwrap()).wrapping_add(1);
+        packet.truncate(40);
+        packet[3] = 40;
+        packet[27] = 1;
+        packet[28..32].copy_from_slice(&seq.to_be_bytes());
+        packet[32..34].copy_from_slice(&[0x50, 0x10]);
+        stack.input(&packet);
+        let stream = accepted.try_recv().unwrap().accept().unwrap();
+        let mut data = bytes::Bytes::from(vec![8; 3 * 1460 + 1]);
+        let len = data.len();
+        assert_eq!(stream.send_offloaded(&mut data, len).await.unwrap(), len);
+        assert_eq!(out.backlog(), 4);
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, out.room(0))
+                .await
+                .is_err()
+        );
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(frame.tcp_offload().unwrap().1.len(), len);
+        assert_eq!(out.room(0).await, 4);
+        let mut batch = packet.clone();
+        packet[28..32].copy_from_slice(&seq.wrapping_add(len as u32).to_be_bytes());
+        packet[2..4].copy_from_slice(&40040u16.to_be_bytes());
+        batch.extend_from_slice(&packet);
+        batch.resize(40080, 9);
+        let ptr = batch[80..].as_ptr();
+        stack.input_owned_batch(batch.into(), [0..40, 40..40080]);
+        let upload = stream.receive_bytes().await.unwrap().unwrap();
+        assert_eq!(upload.len(), 40000);
+        assert_eq!(upload.as_ptr(), ptr);
+        assert_eq!(stack.tcp_buffered_bytes(), 0);
+        stack.shutdown();
+    }
+
+    #[tokio::test]
+    async fn queues_share_capacity_preserve_order_and_reset_together() {
+        let out = Output::new(5, 2, false);
+        let mut left = PacketReceiver(out.clone(), 0);
+        let mut right = PacketReceiver(out.clone(), 1);
+        out.push_to(3, vec![packet(1), packet(2), packet(3)]);
+        assert_eq!(out.stats.dropped_output.load(Relaxed), 1);
+        assert_eq!(out.room(2).await, 3);
+        out.push_to(2, vec![packet(4)]);
+        assert_eq!(left.recv().await.unwrap().last(), Some(&4));
+        let mut batch = VecDeque::new();
+        assert!(right.recv_into(&mut batch, 32).await);
+        assert_eq!(
+            batch.iter().map(|p| *p.last().unwrap()).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        out.push_to(3, vec![packet(5)]);
+        let next = out.next();
+        next.reset(4);
+        out.push_to(0, vec![packet(6)]);
+        assert_eq!(next.backlog(), 0);
+        assert_eq!(out.room(3).await, 0);
+        next.push_to(3, vec![packet(7)]);
+        assert_eq!(right.recv().await.unwrap().last(), Some(&7));
+        next.close();
+        assert!(left.recv().await.is_none());
+        assert!(right.recv().await.is_none());
     }
 }

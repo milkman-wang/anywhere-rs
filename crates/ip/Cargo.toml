@@ -10,6 +10,10 @@ readme = "README.md"
 keywords = ["tun", "tcp", "ip", "netstack", "vpn"]
 categories = ["network-programming"]
 
+[dependencies]
+bytes = "1"
+arrayvec = "0.7"
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { version = "1", features = ["event", "thread", "time"] }
 

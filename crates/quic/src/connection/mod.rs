@@ -23,7 +23,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 
-pub use event::{ConnectionState, Event, Statistics, TimeoutKind, Transmit};
+pub use event::{ConnectionState, Event, ReceiveStatistics, Statistics, TimeoutKind, Transmit};
 pub use tls::{HandshakeAction, TlsProvider};
 
 use self::{
@@ -193,6 +193,7 @@ pub struct Connection {
     acknowledged_scratch: Vec<SentPacket>,
 
     statistics: Statistics,
+    receive_statistics: ReceiveStatistics,
 }
 
 pub struct ConnectionBuilder {
@@ -369,6 +370,7 @@ impl ConnectionBuilder {
             plaintext_arena: BytesMut::with_capacity(arena_capacity),
             acknowledged_scratch: Vec::new(),
             statistics: Statistics::default(),
+            receive_statistics: ReceiveStatistics::default(),
             local_transport_parameters: parameters,
             settings,
         })
@@ -464,6 +466,32 @@ impl Connection {
 
     pub fn statistics(&self) -> Statistics {
         self.statistics
+    }
+
+    pub fn receive_statistics(&self) -> ReceiveStatistics {
+        self.receive_statistics
+    }
+
+    /// 仅在诊断采样时遍历流。依次为连接窗口、最大流窗口、发送队列字节、
+    /// 尚未归还额度的接收字节（含空洞）。窗口是额度，不是已分配内存。
+    pub fn buffer_usage(&self) -> (u64, u64, usize, u64) {
+        let mut largest = 0;
+        let mut buffered = 0;
+        for stream in self.streams.values() {
+            largest = largest.max(stream.receive_window);
+            if let Some(send) = &stream.send {
+                buffered += send.buffered_bytes();
+            }
+        }
+        let returned = self
+            .receive_unsent_max_offset
+            .saturating_sub(self.receive_window);
+        (
+            self.receive_window,
+            largest,
+            buffered,
+            self.receive_offset.saturating_sub(returned),
+        )
     }
 
     pub fn path(&self) -> Path {

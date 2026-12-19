@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use super::driver::Shared;
 use super::{QuicConnection, connection_error, quic_error};
 use crate::networking::transport::{
-    DatagramTransport, DialResolution, Dialer, UdpDiagnostics, UdpTransport,
+    DatagramTransport, Dialer, RawBatch, UdpDiagnostics, UdpTransport, socket_host,
 };
 use crate::{AnywhereError, Error, QuicError, Result, TransportError};
 
@@ -54,7 +54,7 @@ pub(super) async fn open_socket(
     port: u16,
     codec: &Codec,
 ) -> Result<UdpTransport> {
-    let udp = UdpTransport::connect(dialer, host, port, DialResolution::Proxies).await?;
+    let udp = UdpTransport::connect_quic(dialer, host, port).await?;
     if let Some(prelude) = codec.as_ref().and_then(|codec| codec.prelude()) {
         udp.send(prelude).await?;
     }
@@ -84,6 +84,7 @@ impl<T: DatagramTransport> Carrier<T> {
         &self,
         limit: usize,
         packets: &mut Vec<Bytes>,
+        raw: &mut RawBatch,
     ) -> (Option<Path>, Result<()>) {
         let (mut reader, codec) = match self {
             Self::Fixed(transport) => return (None, transport.receive_batch(limit, packets).await),
@@ -106,7 +107,7 @@ impl<T: DatagramTransport> Carrier<T> {
                         return (None, Err(quic_error(QuicError::Closed { graceful: true })));
                     }
                 }
-                result = active.udp.receive_batch(limit, packets) => {
+                result = active.udp.receive_into(limit, packets, codec.is_none().then_some(&mut *raw)) => {
                     return (Some(active.path), result.and_then(|()| decode(codec, start, packets)));
                 }
                 (path, packet) = alternate => {
@@ -164,6 +165,15 @@ pub(super) struct Network {
 }
 
 impl Network {
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn udp_sockets(&self) -> (Arc<UdpTransport>, Option<Arc<UdpTransport>>) {
+        let sockets = self.sockets.borrow();
+        (
+            sockets.active.udp.clone(),
+            sockets.candidate.as_ref().map(|s| s.udp.clone()),
+        )
+    }
+
     pub fn new(
         udp: UdpTransport,
         path: Path,
@@ -269,7 +279,7 @@ impl Shared {
         }) else {
             return false;
         };
-        let Ok(udp) = open_socket(&dialer, &remote.ip().to_string(), remote.port(), &codec).await
+        let Ok(udp) = open_socket(&dialer, &socket_host(remote), remote.port(), &codec).await
         else {
             return false;
         };
@@ -389,7 +399,7 @@ impl QuicConnection {
                     Ok(session.engine.is_handshake_confirmed().then_some(()))
                 })
                 .await?;
-            let udp = open_socket(&dialer, &remote.ip().to_string(), remote.port(), &codec).await?;
+            let udp = open_socket(&dialer, &socket_host(remote), remote.port(), &codec).await?;
             let (local, peer) = udp.socket_addrs()?;
             let path = Path::new(local, peer);
             let socket = Socket {

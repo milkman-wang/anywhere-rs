@@ -401,6 +401,9 @@ impl Connection {
                 }
             }
         }
+        if !is_redundant && offset > read_offset {
+            self.receive_statistics.out_of_order_stream_frames += 1;
+        }
         self.receive_offset = connection_received;
         self.extend_connection_receive_window(returned_credit);
         self.events.extend(delivery);

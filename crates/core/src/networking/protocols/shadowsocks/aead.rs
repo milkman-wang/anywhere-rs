@@ -57,11 +57,24 @@ impl ChunkCipher {
         Ok(opened)
     }
 
+    pub(super) fn open_in_place(&mut self, sealed: &mut [u8]) -> Result<()> {
+        let length = sealed
+            .len()
+            .checked_sub(TAG_LEN)
+            .ok_or_else(|| cipher_error(CipherError::DecryptionFailed))?;
+        let (ciphertext, tag) = sealed.split_at_mut(length);
+        self.aead
+            .open_in_place(&self.nonce, &[], ciphertext, tag)
+            .map_err(|_| cipher_error(CipherError::DecryptionFailed))?;
+        self.advance();
+        Ok(())
+    }
+
     pub(super) fn open_length(&mut self, sealed: &[u8]) -> Result<usize> {
-        let mut length = Vec::with_capacity(2);
-        if self.open_append(sealed, &mut length)? != 2 {
-            return Err(cipher_error(CipherError::DecryptionFailed));
-        }
+        let mut length: [u8; 2 + TAG_LEN] = sealed
+            .try_into()
+            .map_err(|_| cipher_error(CipherError::DecryptionFailed))?;
+        self.open_in_place(&mut length)?;
         Ok(usize::from(u16::from_be_bytes([length[0], length[1]])))
     }
 

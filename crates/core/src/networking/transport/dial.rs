@@ -164,6 +164,27 @@ impl Dialer {
         port: u16,
         resolution: DialResolution,
     ) -> Result<DialCandidates> {
+        // IpAddr 不能保存链路本地地址的接口编号，必须在普通地址解析前处理。
+        #[cfg(any(target_os = "linux", test))]
+        if let Some((ip, zone)) = strip_brackets(host).rsplit_once('%')
+            && let Ok(ip) = ip.parse::<std::net::Ipv6Addr>()
+        {
+            let scope = zone.parse::<u32>().ok();
+            #[cfg(target_os = "linux")]
+            let scope = scope.or_else(|| nix::net::if_::if_nametoindex(zone).ok());
+            let scope = scope.filter(|&id| id != 0).ok_or_else(|| {
+                AnywhereError::Dns(DnsError::ResolutionFailed {
+                    host: Some(host.into()),
+                    detail: Some("无效的 IPv6 接口".into()),
+                })
+            })?;
+            let address = std::net::SocketAddrV6::new(ip, port, 0, scope);
+            return Ok(DialCandidates {
+                pending: vec![SocketAddr::V6(address)].into_iter(),
+                fallback: Vec::new(),
+                served: 0,
+            });
+        }
         Ok(DialCandidates::new(
             self.addresses(host, resolution).await?,
             port,
@@ -237,4 +258,40 @@ pub(super) fn strip_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+// QUIC 重建路径和 DNS 的 UDP→TCP 回退都要沿用原来的接口。
+pub(crate) fn socket_host(address: SocketAddr) -> String {
+    #[cfg(any(target_os = "linux", test))]
+    if let SocketAddr::V6(v6) = address
+        && v6.scope_id() != 0
+    {
+        return format!("{}%{}", v6.ip(), v6.scope_id());
+    }
+    address.ip().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ipv6_candidates_preserve_scope_when_redialing() {
+        let dialer = Dialer::system();
+        for host in [
+            "[fe80::abcd%7]",
+            "fe80::abcd%7",
+            "[2001:db8::1]",
+            "2001:db8::1",
+        ] {
+            let mut candidates = dialer
+                .candidates(host, 443, DialResolution::Proxies)
+                .await
+                .unwrap();
+            let peer = candidates.next().unwrap();
+            assert_eq!(socket_host(peer), strip_brackets(host));
+            assert_eq!(peer.port(), 443);
+            assert!(!candidates.has_next());
+        }
+    }
 }

@@ -394,15 +394,16 @@ impl TlsClient {
                 transcript.extend_from_slice(&message);
             }
 
-            let record = reader.next().await?;
+            let mut record = reader.next().await?;
             let (header, body) = record.split_at(RECORD_HEADER_LEN);
             match header[0] {
                 CONTENT_CHANGE_CIPHER_SPEC => {}
                 CONTENT_ALERT => return Err(alert(body)),
                 CONTENT_APPLICATION_DATA => {
-                    let mut opened = Vec::with_capacity(body.len());
+                    let header = record.split_to(RECORD_HEADER_LEN);
+                    let mut opened = record;
                     let inner = server
-                        .open(header, body, &mut opened)
+                        .open(&header, &mut opened)
                         .map_err(|_| handshake_failed("handshake record failed to authenticate"))?;
                     match inner {
                         CONTENT_HANDSHAKE => {

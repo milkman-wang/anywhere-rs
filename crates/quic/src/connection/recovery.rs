@@ -85,6 +85,7 @@ impl Connection {
             }
         }
         if !acknowledged.is_empty() {
+            self.receive_statistics.packets_acked += acknowledged.len() as u64;
             let loss = self.detect_lost(level, now);
             summary.bytes_lost = loss.bytes_lost;
             self.handle_loss(loss, level, now);

@@ -313,9 +313,16 @@ impl Connection {
         ack_threshold: usize,
     ) {
         if let Some(space) = self.spaces.get_mut(level) {
-            space
-                .ack_tracker
-                .record_received(number, is_ack_eliciting, received_at, ack_threshold);
+            let tracker = &mut space.ack_tracker;
+            if tracker
+                .largest_received()
+                .is_some_and(|largest| number < largest)
+            {
+                self.receive_statistics.reordered_packets += 1;
+            }
+            if tracker.record_received(number, is_ack_eliciting, received_at, ack_threshold) {
+                self.receive_statistics.ack_ranges_evicted += 1;
+            }
         }
     }
 
@@ -705,8 +712,12 @@ impl Connection {
                     bidirectional,
                     maximum,
                 } => self.handle_max_streams(bidirectional, maximum),
-                Frame::DataBlocked(limit) => self.handle_data_blocked(limit)?,
+                Frame::DataBlocked(limit) => {
+                    self.receive_statistics.data_blocked += 1;
+                    self.handle_data_blocked(limit)?;
+                }
                 Frame::StreamDataBlocked { stream_id, limit } => {
+                    self.receive_statistics.stream_data_blocked += 1;
                     self.handle_stream_data_blocked(stream_id, limit)?;
                 }
                 Frame::StreamsBlocked {
@@ -784,5 +795,159 @@ impl Connection {
             .max_send_udp_payload_size
             .max(super::MIN_ARENA_PACKET_CAPACITY)
             * super::ARENA_PACKETS_PER_CHUNK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CipherSuite, ConnectionId, HandshakeAction, StreamId, TlsError, TlsProvider,
+        TransportParameters,
+        packet::{PacketBuilder, PacketSpec},
+    };
+
+    struct Established;
+    impl TlsProvider for Established {
+        fn start_handshake(&mut self, _: &[u8]) -> Result<Vec<HandshakeAction>, TlsError> {
+            unreachable!()
+        }
+        fn receive_crypto_data(
+            &mut self,
+            _: &[u8],
+            _: EncryptionLevel,
+        ) -> Result<Vec<HandshakeAction>, TlsError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn hy2_receive_credit_keeps_up_with_long_rtt_startup() {
+        const MIB: u64 = 1 << 20;
+        for rtt_ms in [150, 200] {
+            let addr = "127.0.0.1:443".parse().unwrap();
+            let params = TransportParameters {
+                initial_max_data: 3 * MIB / 2,
+                initial_max_stream_data_bidi_local: MIB,
+                ..Default::default()
+            };
+            let mut c = Connection::new(
+                params,
+                Path::new(addr, addr),
+                Box::new(Established),
+                Instant::from_nanos(0),
+            );
+            c.state = ConnectionState::Established;
+            c.remote_transport_parameters = Some(TransportParameters::default());
+            c.local_bidi_max_streams = 1;
+            c.settings.max_stream_window = 12 * MIB;
+            c.settings.max_connection_window = 24 * MIB;
+            c.congestion.smoothed_rtt = rtt_ms * time::MILLISECOND;
+            c.spaces.application.write_keys = Some(Arc::new(
+                PacketKeys::new(CipherSuite::Aes128GcmSha256, &[2; 32], VERSION).unwrap(),
+            ));
+            let id = c.open_stream(true).unwrap();
+
+            // 近似发送端启动，每 RTT 从 10 个 1200 字节包起翻倍，直至 300 Mbps。
+            // 每轮均分 60 批，更新额度要过一个完整 RTT 才能带回新数据。
+            let mut limits = [MIB; 60];
+            let mut offset = 0;
+            let mut now = 0;
+            let data = Bytes::from(vec![0; 125_000]);
+            for round in 1..=12 {
+                let batch = (12_000_u64 << (round - 1)).min(37_500 * rtt_ms) / 60;
+                for limit in &mut limits {
+                    now += c.congestion.smoothed_rtt / 60;
+                    assert!(offset + batch <= *limit, "RTT {rtt_ms} ms, round {round}");
+                    c.handle_stream_frame(id.0, offset, &data[..batch as usize], false, &data)
+                        .unwrap();
+                    offset += batch;
+                    c.drain_events().for_each(drop);
+                    if c.extend_receive_window(id, batch as usize) {
+                        assert!(c.write(&mut [0; 1452], Instant::from_nanos(now)).is_some());
+                    }
+                    *limit = c.receive_max_offset.min(c.streams[&id].receive_max_offset);
+                }
+                if round == 9 {
+                    assert_eq!(c.streams[&id].receive_window, 12 * MIB);
+                }
+                if round >= 10 {
+                    assert_eq!(c.buffer_usage(), (24 * MIB, 12 * MIB, 0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_gap_duplicate_and_credit_after_consumption() {
+        let addr = "127.0.0.1:443".parse().unwrap();
+        let path = Path::new(addr, addr);
+        let now = Instant::from_nanos(1_000_000);
+        let params = TransportParameters {
+            initial_max_data: 16,
+            initial_max_stream_data_bidi_remote: 16,
+            initial_max_streams_bidi: 1,
+            ..Default::default()
+        };
+        let mut c = Connection::new(params, path, Box::new(Established), now);
+        c.state = ConnectionState::Established;
+        let keys =
+            Arc::new(PacketKeys::new(CipherSuite::Aes128GcmSha256, &[1; 32], VERSION).unwrap());
+        c.spaces.application.read_keys = Some(keys.clone());
+        c.spaces.application.write_keys = Some(Arc::new(
+            PacketKeys::new(CipherSuite::Aes128GcmSha256, &[2; 32], VERSION).unwrap(),
+        ));
+        let id = StreamId(1);
+        let dest = c.original_source_id;
+        let packet = |number, offset, data: &[u8]| {
+            let mut buf = [0; 1200];
+            let mut builder = PacketBuilder::new(
+                &mut buf,
+                PacketSpec {
+                    packet_type: PacketType::OneRtt,
+                    version: VERSION,
+                    destination_id: &dest,
+                    source_id: &ConnectionId::EMPTY,
+                    token: &[],
+                    packet_number: number,
+                    packet_number_length: 2,
+                    key_phase: false,
+                },
+            )
+            .unwrap();
+            assert!(builder.writer().write_stream(id.0, offset, data, false));
+            let len = builder.finish(&keys);
+            buf[..len].to_vec()
+        };
+        let later = packet(2, 4, b"efgh");
+        c.receive(&packet(0, 0, b"ab"), path, now);
+        c.receive(&later, path, now);
+        c.receive(&later, path, now);
+        let mut out = [0; 1452];
+        assert!(c.write(&mut out, now).is_some());
+        assert_eq!(c.receive_statistics().ack_ranges_sent, 2);
+        assert_eq!(c.receive_max_offset, 16);
+        c.receive(&packet(1, 2, b"cd"), path, now);
+        assert_eq!(c.statistics().packets_received, 3);
+        assert_eq!(c.statistics().packets_discarded, 1);
+        assert_eq!(c.receive_statistics().reordered_packets, 1);
+        assert_eq!(c.receive_statistics().out_of_order_stream_frames, 1);
+        let delivered = c
+            .drain_events()
+            .filter_map(|event| match event {
+                Event::StreamData { data, .. } => Some(data),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, b"abcdefgh");
+        assert_eq!(c.buffer_usage(), (16, 16, 0, 8));
+        assert!(!c.extend_receive_window(id, 4));
+        assert!(c.extend_receive_window(id, 4));
+        assert!(c.write(&mut out, now).is_some());
+        assert_eq!(c.receive_statistics().ack_frames_sent, 2);
+        assert_eq!(c.receive_max_offset, 24);
+        assert_eq!(c.streams[&id].receive_max_offset, 24);
+        assert_eq!(c.buffer_usage(), (16, 16, 0, 0));
     }
 }

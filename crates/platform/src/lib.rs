@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
+
 mod device;
 mod profile;
+#[cfg(any(target_os = "linux", test))]
+mod vnet;
 
 use std::collections::VecDeque;
 use std::io;
@@ -15,6 +19,7 @@ use anywhere_engine::{
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 pub use profile::{ResolverHandle, TunnelProfile};
@@ -30,6 +35,7 @@ enum Command {
     Adopt(OwnedFd, Reply<()>),
     PathChanged(Reply<()>),
     Stats(Reply<TunnelStats>),
+    TcpBuffered(Reply<usize>),
     ResetStats(Reply<()>),
     Active(Reply<Vec<FlowReport>>),
     Recent(Reply<Vec<FlowReport>>),
@@ -45,13 +51,46 @@ pub struct TunDevice {
     traffic: TrafficLedger,
     logs: LogBuffer,
     throughput_test: ThroughputTest,
+    writes: Arc<[device::WriteStats]>,
 }
 
 impl TunDevice {
     pub fn start(fd: OwnedFd, dialer: Dialer, config: TunnelConfig) -> io::Result<Self> {
+        Self::start_driver(fd, dialer, config, device::Format::Raw, 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start_linux(
+        fd: OwnedFd,
+        dialer: Dialer,
+        config: TunnelConfig,
+        vnet: bool,
+        writers: usize,
+    ) -> io::Result<Self> {
+        let format = if vnet {
+            device::Format::Vnet
+        } else {
+            device::Format::Raw
+        };
+        Self::start_driver(fd, dialer, config, format, writers)
+    }
+
+    fn start_driver(
+        fd: OwnedFd,
+        dialer: Dialer,
+        config: TunnelConfig,
+        format: device::Format,
+        writers: usize,
+    ) -> io::Result<Self> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let device = device::register(fd)?;
-        let (mut tunnel, output) = Tunnel::start(dialer, config)?;
+        let (mut tunnel, mut outputs) = Tunnel::start_with_offload(
+            dialer,
+            config,
+            writers.max(1),
+            !matches!(format, device::Format::Raw),
+        )?;
+        let output = if writers == 0 { outputs.pop() } else { None };
         let metrics = tunnel.connection_metrics().clone();
         let traffic = tunnel.traffic_ledger().clone();
         let logs = tunnel.logs().clone();
@@ -59,8 +98,13 @@ impl TunDevice {
         let (commands, receiver) = mpsc::channel(32);
         let (cancel, cancelled) = watch::channel(false);
         let (done, completion) = watch::channel(None);
+        let writes: Arc<[_]> = (0..writers.max(1))
+            .map(|_| device::WriteStats::default())
+            .collect();
+        let counters = writes.clone();
         runtime.spawn(async move {
-            let result = run(device, &mut tunnel, output, receiver, cancelled).await;
+            let driver = Driver::new(device, format, outputs, counters);
+            let result = run(driver, &mut tunnel, output, receiver, cancelled).await;
             tunnel.shutdown().await;
             done.send_replace(Some(result.map_err(Arc::new)));
         });
@@ -72,6 +116,7 @@ impl TunDevice {
             traffic,
             logs,
             throughput_test,
+            writes,
         })
     }
 
@@ -152,6 +197,25 @@ impl TunDevice {
         self.request(Command::Stats).await
     }
 
+    pub async fn tcp_buffered_bytes(&self) -> io::Result<usize> {
+        self.request(Command::TcpBuffered).await
+    }
+
+    /// 自设备启动以来各写任务成功提交的 TCP 卸载帧、载荷切片和载荷字节数。
+    pub fn tcp_write_stats(&self) -> Vec<(u64, u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.writes
+            .iter()
+            .map(|stats| {
+                (
+                    stats.frames.load(Relaxed),
+                    stats.chunks.load(Relaxed),
+                    stats.bytes.load(Relaxed),
+                )
+            })
+            .collect()
+    }
+
     pub async fn reset_stats(&self) -> io::Result<()> {
         self.request(Command::ResetStats).await
     }
@@ -196,14 +260,86 @@ async fn restart(
     }
 }
 
-async fn run(
-    mut fd: AsyncFd<OwnedFd>,
-    tunnel: &mut Tunnel,
+type Device = Arc<AsyncFd<OwnedFd>>;
+
+struct Driver {
+    fd: Device,
+    format: device::Format,
+    changes: watch::Sender<(Device, u64)>,
+    writers: JoinSet<io::Result<()>>,
+    writes: Arc<[device::WriteStats]>,
+}
+
+impl Driver {
+    fn new(
+        fd: AsyncFd<OwnedFd>,
+        format: device::Format,
+        outputs: Vec<PacketReceiver>,
+        writes: Arc<[device::WriteStats]>,
+    ) -> Self {
+        let fd = Arc::new(fd);
+        let (changes, _) = watch::channel((fd.clone(), 0));
+        let mut writers = JoinSet::new();
+        for (index, output) in outputs.into_iter().enumerate() {
+            writers.spawn(write_loop(
+                changes.subscribe(),
+                output,
+                format,
+                writes.clone(),
+                index,
+            ));
+        }
+        Self {
+            fd,
+            format,
+            changes,
+            writers,
+            writes,
+        }
+    }
+
+    fn reset(&self) {
+        self.changes
+            .send_modify(|(_, generation)| *generation = generation.wrapping_add(1));
+    }
+}
+
+async fn write_loop(
+    mut changes: watch::Receiver<(Device, u64)>,
     mut output: PacketReceiver,
+    format: device::Format,
+    writes: Arc<[device::WriteStats]>,
+    index: usize,
+) -> io::Result<()> {
+    let mut pending = VecDeque::with_capacity(device::BATCH);
+    let (mut fd, mut generation) = changes.borrow_and_update().clone();
+    loop {
+        tokio::select! {
+            biased;
+            changed = changes.changed() => {
+                if changed.is_err() { return Ok(()); }
+                let next = changes.borrow_and_update();
+                if next.1 != generation {
+                    pending.clear();
+                }
+                (fd, generation) = next.clone();
+            }
+            available = output.recv_into(&mut pending, device::BATCH), if pending.is_empty() => {
+                if !available { return Ok(()); }
+            }
+            ready = fd.writable(), if !pending.is_empty() => device::write_batch(ready?, &mut pending, format, &writes[index])?,
+        }
+    }
+}
+
+async fn run(
+    mut driver: Driver,
+    tunnel: &mut Tunnel,
+    mut output: Option<PacketReceiver>,
     mut commands: mpsc::Receiver<Command>,
     mut cancel: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let mut input = device::Ingress::new();
+    let mut input = device::Ingress::new(driver.format);
     let mut pending = VecDeque::new();
     let mut replacement = None;
     let mut restarted: Option<Instant> = None;
@@ -211,14 +347,17 @@ async fn run(
     let mut due = Instant::now();
     while !*cancel.borrow() {
         if let Some(adopted) = replacement.take() {
-            fd = adopted;
+            driver.fd = Arc::new(adopted);
+            driver
+                .changes
+                .send_modify(|(fd, _)| *fd = driver.fd.clone());
         }
         tokio::select! {
             _ = cancel.changed() => break,
             () = sleep_until(due), if deferred.is_some() => {
                 if let Some((dialer, config)) = deferred.take() {
                     restarted = Some(Instant::now());
-                    if restart(tunnel, dialer, config).await.is_ok() { pending.clear(); }
+                    if restart(tunnel, dialer, config).await.is_ok() { pending.clear(); driver.reset(); }
                 }
             }
             command = commands.recv() => match command {
@@ -233,7 +372,7 @@ async fn run(
                         deferred = None;
                         restarted = Some(Instant::now());
                         let result = restart(tunnel, dialer, config).await;
-                        if result.is_ok() { pending.clear(); }
+                        if result.is_ok() { pending.clear(); driver.reset(); }
                         let _ = reply.send(result);
                     }
                 }
@@ -257,6 +396,7 @@ async fn run(
                     let _ = reply.send(tunnel.path_changed().await);
                 }
                 Some(Command::Stats(reply)) => { let _ = reply.send(Ok(tunnel.stats())); }
+                Some(Command::TcpBuffered(reply)) => { let _ = reply.send(Ok(tunnel.tcp_buffered_bytes())); }
                 Some(Command::ResetStats(reply)) => {
                     tunnel.reset_stats();
                     let _ = reply.send(Ok(()));
@@ -266,13 +406,73 @@ async fn run(
                 Some(Command::Trim(critical, reply)) => { let _ = reply.send(Ok(tunnel.trim_memory(critical))); }
                 None => break,
             },
-            ready = fd.readable() => input.read_batch(ready?, tunnel)?,
-            packets = output.recv_batch(device::BATCH), if pending.is_empty() => {
-                if packets.is_empty() { break; }
-                pending = packets.into();
+            result = driver.writers.join_next(), if !driver.writers.is_empty() => {
+                return result.unwrap()?;
             }
-            ready = fd.writable(), if !pending.is_empty() => device::write_batch(ready?, &mut pending)?,
+            ready = driver.fd.readable() => input.read_batch(ready?, tunnel)?,
+            available = async { output.as_mut().unwrap().recv_into(&mut pending, device::BATCH).await },
+                if output.is_some() && pending.is_empty() => {
+                if !available { break; }
+            }
+            ready = driver.fd.writable(), if !pending.is_empty() => device::write_batch(ready?, &mut pending, driver.format, &driver.writes[0])?,
         }
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anywhere_core::networking::transport::SystemPlatform;
+    use std::os::unix::net::UnixDatagram;
+    use tokio::time::timeout;
+
+    // 用保留包边界的本地描述符验证读写、换代和关闭，不需要 TUN 权限或外部端口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_and_parallel_vnet_round_trip() {
+        for (format, writers, prefix) in
+            [(device::Format::Raw, 0, 0), (device::Format::Vnet, 2, 10)]
+        {
+            let (tun, peer) = UnixDatagram::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
+            let device = TunDevice::start_driver(
+                tun.into(),
+                Dialer::new(SystemPlatform),
+                TunnelConfig::default(),
+                format,
+                writers,
+            )
+            .unwrap();
+            for port in 5000u16..5008 {
+                let mut packet = vec![0; prefix + 40];
+                let ip = &mut packet[prefix..];
+                ip[0] = 0x45;
+                ip[3] = 40;
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..20].copy_from_slice(&[10, 0, 0, 2, 10, 0, 0, 3]);
+                ip[20..22].copy_from_slice(&port.to_be_bytes());
+                ip[23] = 80;
+                ip[32..36].copy_from_slice(&[0x50, 2, 0xff, 0xff]);
+                peer.send(&packet).await.unwrap();
+                let mut reply = [0; 128];
+                let len = timeout(Duration::from_secs(2), peer.recv(&mut reply))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(len >= prefix + 40);
+                assert_eq!(&reply[..prefix], &packet[..prefix]);
+                assert_eq!(reply[prefix + 33], 0x12);
+                assert_eq!(&reply[prefix + 22..prefix + 24], &port.to_be_bytes());
+                if port == 5003 {
+                    device.switch(TunnelConfig::default()).await.unwrap();
+                }
+            }
+            device.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests;

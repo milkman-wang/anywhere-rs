@@ -1,4 +1,8 @@
 mod config;
+#[cfg(any(target_os = "linux", test))]
+mod diagnostics;
+#[cfg(any(target_os = "linux", test))]
+pub use diagnostics::connection_snapshots;
 mod driver;
 mod path;
 mod stream;
@@ -201,6 +205,8 @@ impl QuicConnection {
             .map_err(connection_error)?;
         let shared = Shared::new(engine, handshake, network);
         let connection = Self(Arc::new(Owner(shared.clone())));
+        #[cfg(any(target_os = "linux", test))]
+        diagnostics::register(&connection);
         tokio::spawn(
             shared
                 .clone()

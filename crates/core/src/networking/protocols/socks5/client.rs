@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -87,7 +87,7 @@ impl Socks5Client {
         config: &ProxyConfiguration,
         tunnel: Option<AnyProxyConnection>,
         command: u8,
-    ) -> Result<(Handshake, Option<IpAddr>, u16)> {
+    ) -> Result<(Handshake, Option<SocketAddr>, u16)> {
         let (transport, peer) = if let Some(tunnel) = tunnel {
             (AnyByteTransport::new(TunneledTransport::new(tunnel)), None)
         } else {
@@ -101,7 +101,7 @@ impl Socks5Client {
             })
             .await?;
             let peer = if command == UDP_ASSOCIATE {
-                Some(tcp.peer_addr()?.ip())
+                Some(tcp.peer_addr()?)
             } else {
                 None
             };

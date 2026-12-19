@@ -21,6 +21,7 @@ pub(crate) struct InboundSegment<'a> {
     pub(crate) header: TcpHeader,
     pub(crate) options: &'a [u8],
     pub(crate) payload: &'a [u8],
+    pub(crate) storage: Option<&'a bytes::Bytes>,
 }
 
 #[derive(Debug)]
@@ -139,6 +140,7 @@ fn segment(bytes: &[u8], source: IpAddr, destination: IpAddr) -> Decoded<'_> {
         header,
         options: &bytes[tcp::HEADER_LEN..header.data_offset],
         payload: &bytes[header.data_offset..],
+        storage: None,
     })
 }
 

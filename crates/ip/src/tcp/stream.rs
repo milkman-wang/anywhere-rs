@@ -75,6 +75,10 @@ impl TcpStream {
         self.connection.is_open()
     }
 
+    pub fn output_shard(&self) -> usize {
+        self.connection.key().shard(crate::stack::SHARD_COUNT)
+    }
+
     pub fn send_buffer_space(&self) -> usize {
         self.connection.send_buffer_space()
     }
@@ -83,11 +87,17 @@ impl TcpStream {
         &self,
         context: &mut Context<'_>,
     ) -> Poll<Result<Option<Vec<u8>>, ConnectionError>> {
-        self.connection.poll_receive(context)
+        self.connection
+            .poll_receive(context)
+            .map_ok(|chunk| chunk.map(Vec::from))
     }
 
     pub async fn receive(&self) -> Result<Option<Vec<u8>>, ConnectionError> {
         poll_fn(|context| self.poll_receive(context)).await
+    }
+
+    pub async fn receive_bytes(&self) -> Result<Option<bytes::Bytes>, ConnectionError> {
+        poll_fn(|context| self.connection.poll_receive(context)).await
     }
 
     pub fn consume(&self, count: usize) -> bool {
@@ -115,6 +125,21 @@ impl TcpStream {
             data = &data[written..];
         }
         Ok(())
+    }
+
+    /// 仅用于能处理 OutboundPacket::tcp_offload 的输出端。成功时移走已排队的前缀。
+    pub async fn send_offloaded(
+        &self,
+        data: &mut bytes::Bytes,
+        limit: usize,
+    ) -> Result<usize, ConnectionError> {
+        let demand = data.len().min(limit);
+        poll_fn(|context| {
+            self.connection.send_with(Some(context), demand, |core| {
+                core.write_offloaded(data, demand)
+            })
+        })
+        .await
     }
 
     pub fn poll_send_with<E, F>(
@@ -177,24 +202,25 @@ impl TcpStream {
         self.connection.terminate(false);
     }
 
-    fn fill_segments<E, F>(&self, grant: Grant, fill: F) -> Result<usize, E>
+    fn fill_segments<E, F>(&self, mut grant: Grant, fill: F) -> Result<usize, E>
     where
         E: From<ConnectionError>,
         F: FnOnce(&mut [IoSliceMut<'_>]) -> Result<usize, E>,
     {
         let (limit, segment_size) = (grant.bytes, grant.segment_size);
+        let mut buffers = std::mem::take(&mut grant.buffers);
         let mut reservation = Reservation {
             connection: &self.connection,
             grant: Some(grant),
         };
-        let mut buffers: Vec<Arc<[u8]>> = (0..limit.div_ceil(segment_size))
-            .map(|_| segment::buffer(segment_size))
-            .collect();
+        buffers.resize_with(limit.div_ceil(segment_size), || {
+            segment::buffer(segment_size)
+        });
         let filled = {
             let mut remaining = limit;
             let mut slices: Vec<IoSliceMut<'_>> = buffers
                 .iter_mut()
-                .filter_map(Arc::get_mut)
+                .map(Arc::make_mut)
                 .map(|bytes| {
                     let length = remaining.min(segment_size);
                     remaining -= length;
