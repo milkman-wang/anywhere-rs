@@ -76,9 +76,11 @@ pub struct TunDevice {
     logs: LogBuffer,
     throughput_test: ThroughputTest,
     writes: Arc<[WriteStats]>,
+    sockets: anywhere_engine::SocketIngress,
 }
 
 enum Link {
+    Sockets,
     #[cfg(unix)]
     Fd(OwnedFd),
     Port(Arc<dyn PacketPort>),
@@ -95,6 +97,7 @@ impl Link {
                     Writer::Fd(fd),
                 ))
             }
+            Self::Sockets => Ok((Reader::Sockets, Writer::Sockets)),
             Self::Port(port) => {
                 let (reader, writer) = port::register(port)?;
                 Ok((Reader::Port(reader), Writer::Port(writer)))
@@ -104,6 +107,7 @@ impl Link {
 }
 
 enum Reader {
+    Sockets,
     #[cfg(unix)]
     Fd(Arc<AsyncFd<OwnedFd>>, device::Ingress),
     Port(port::Reader),
@@ -118,6 +122,7 @@ impl Reader {
         match self {
             #[cfg(unix)]
             Self::Fd(fd, ingress) => ingress.read_batch(fd.readable().await?, tunnel),
+            Self::Sockets => std::future::pending().await,
             Self::Port(reader) => reader.receive(tunnel).await,
         }
     }
@@ -126,12 +131,14 @@ impl Reader {
         match self {
             #[cfg(unix)]
             Self::Fd(..) => {}
+            Self::Sockets => (),
             Self::Port(reader) => reader.close().await,
         }
     }
 }
 
 enum Writer {
+    Sockets,
     #[cfg(unix)]
     Fd(Arc<AsyncFd<OwnedFd>>),
     Port(port::Writer),
@@ -151,6 +158,7 @@ impl Writer {
         match self {
             #[cfg(unix)]
             Self::Fd(fd) => device::write_batch(fd.writable().await?, pending, _format, _stats),
+            Self::Sockets => unreachable!(),
             Self::Port(writer) => writer.send(pending).await,
         }?;
         Ok(true)
@@ -186,6 +194,14 @@ impl TunDevice {
         Self::launch(Link::Fd(fd), dialer, config, format, writers)
     }
 
+    pub fn start_sockets(dialer: Dialer, config: TunnelConfig) -> io::Result<Self> {
+        Self::launch(Link::Sockets, dialer, config, Format::Raw, 0)
+    }
+
+    pub fn sockets(&self) -> anywhere_engine::SocketIngress {
+        self.sockets.clone()
+    }
+
     pub fn start_port(
         port: Arc<dyn PacketPort>,
         dialer: Dialer,
@@ -203,12 +219,17 @@ impl TunDevice {
     ) -> io::Result<Self> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let (mut reader, writer) = link.register(format)?;
-        let (mut tunnel, mut outputs) = Tunnel::start_with_offload(
-            dialer,
-            config,
-            writers.max(1),
-            !matches!(format, Format::Raw),
-        )?;
+        let (mut tunnel, mut outputs) = if matches!(reader, Reader::Sockets) {
+            (Tunnel::start_sockets(dialer, config)?, Vec::new())
+        } else {
+            Tunnel::start_with_offload(
+                dialer,
+                config,
+                writers.max(1),
+                !matches!(format, Format::Raw),
+            )?
+        };
+        let sockets = tunnel.sockets();
         let output = if writers == 0 { outputs.pop() } else { None };
         let metrics = tunnel.connection_metrics().clone();
         let traffic = tunnel.traffic_ledger().clone();
@@ -217,7 +238,12 @@ impl TunDevice {
         let (commands, receiver) = mpsc::channel(32);
         let (cancel, cancelled) = watch::channel(false);
         let (done, completion) = watch::channel(None);
-        let writes: Arc<[_]> = (0..writers.max(1)).map(|_| WriteStats::default()).collect();
+        let lanes = if matches!(reader, Reader::Sockets) {
+            0
+        } else {
+            writers.max(1)
+        };
+        let writes: Arc<[_]> = (0..lanes).map(|_| WriteStats::default()).collect();
         let counters = writes.clone();
         runtime.spawn(async move {
             let driver = Driver::new(writer, format, outputs, counters);
@@ -236,6 +262,7 @@ impl TunDevice {
         });
         Ok(Self {
             commands,
+            sockets,
             cancel,
             completion,
             metrics,
@@ -520,7 +547,10 @@ async fn run(
                     let _ = reply.send(result);
                 }
                 Some(Command::Adopt(link, reply)) => {
-                    let result = if matches!(link, Link::Port(_)) && (!driver.writers.is_empty() || !matches!(driver.format, Format::Raw)) {
+                    let result = if matches!(reader, Reader::Sockets) {
+                        Err(io::Error::new(io::ErrorKind::InvalidInput, "no packet stack"))
+                    } else if matches!(link, Link::Port(_))
+                        && (!driver.writers.is_empty() || !matches!(driver.format, Format::Raw)) {
                         Err(io::Error::new(io::ErrorKind::InvalidInput, "packet ports require a single raw packet queue"))
                     } else if reader.reads(&link) {
                         Ok(())
@@ -549,7 +579,9 @@ async fn run(
                 return result.unwrap()?;
             }
             result = reader.receive(tunnel) => result?,
-            result = async { driver.writer.step(output.as_mut().unwrap(), driver.format, &driver.writes[0], &mut pending).await }, if output.is_some() => {
+            result = async {
+                driver.writer.step(output.as_mut().unwrap(), driver.format, &driver.writes[0], &mut pending).await
+            }, if output.is_some() => {
                 if !result? { break; }
             }
         }

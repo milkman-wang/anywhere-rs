@@ -8,6 +8,7 @@ pub struct TunnelStats {
     pub sampled_at: Duration,
     pub tcp_connections: usize,
     pub udp_flows: usize,
+    pub spliced_bytes: u64,
     pub uploaded_bytes: u64,
     pub downloaded_bytes: u64,
     pub dns_answers: u64,
@@ -49,6 +50,7 @@ impl TunnelStats {
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
     pub udp_flows: AtomicUsize,
+    pub spliced: AtomicU64,
     pub uploaded: AtomicU64,
     pub downloaded: AtomicU64,
     pub dns_answers: AtomicU64,
@@ -62,6 +64,7 @@ pub(crate) struct Counters {
 impl Counters {
     pub fn reset(&self) {
         for counter in [
+            &self.spliced,
             &self.uploaded,
             &self.downloaded,
             &self.dns_answers,
@@ -80,6 +83,7 @@ impl Counters {
             sampled_at: now(),
             tcp_connections,
             udp_flows: self.udp_flows.load(Relaxed),
+            spliced_bytes: self.spliced.load(Relaxed),
             uploaded_bytes: self.uploaded.load(Relaxed),
             downloaded_bytes: self.downloaded.load(Relaxed),
             dns_answers: self.dns_answers.load(Relaxed),

@@ -121,6 +121,8 @@ dependencies = [
  "anywhere-ip",
  "anywhere-quic",
  "bytes",
+ "rustix",
+ "socket2",
  "tokio",
 ]
 

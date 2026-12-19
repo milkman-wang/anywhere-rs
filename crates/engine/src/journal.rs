@@ -189,7 +189,7 @@ impl Journal {
         meter.finish(state);
     }
 
-    pub fn evict(&self, command: ProxyEndpointCommand) -> Option<Flow> {
+    pub fn evict(&self, command: ProxyEndpointCommand) -> Option<u64> {
         let tracks: Vec<_> = self.lock().active.values().cloned().collect();
         let now = now();
         let mut preferred: Option<(Duration, Arc<Track>)> = None;
@@ -221,10 +221,10 @@ impl Journal {
             }
         }
         let (_, victim) = preferred.or(fallback)?;
-        let flow = {
+        let id = {
             let mut state = victim.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.report.state = FlowState::ResourceLimit;
-            state.report.flow
+            state.report.id
         };
         let stream = victim
             .stream
@@ -236,7 +236,7 @@ impl Journal {
         if let Some(stream) = stream {
             stream.abort();
         }
-        Some(flow)
+        Some(id)
     }
 
     pub fn active(&self) -> Vec<FlowReport> {

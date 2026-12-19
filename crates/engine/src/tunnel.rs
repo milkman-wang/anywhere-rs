@@ -13,14 +13,15 @@ use anywhere_core::networking::transport::{
 use anywhere_core::utilities::log_buffer::{LogBuffer, LogEntry, LogLevel};
 use anywhere_ip::{Handler, InboundDatagram, PendingConnection, Stack, Verdict};
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{self, JoinHandle, JoinSet};
 
 use crate::journal::{FlowReport, now};
 use crate::output::Output;
 use crate::relay::{PRESSURE_LOG_INTERVAL, Relay, Throttle};
-use crate::udp::{Datagram, UdpPlane};
-use crate::{Flow, OutboundPacket, PacketReceiver, ThroughputTest, TunnelConfig, TunnelStats};
+use crate::socket::{Accepted, Destination, ReturnPath, SocketIngress};
+use crate::udp::{Datagram, Key, UdpPlane};
+use crate::{OutboundPacket, PacketReceiver, ThroughputTest, TunnelConfig, TunnelStats};
 
 #[derive(Debug)]
 pub struct Tunnel {
@@ -28,11 +29,20 @@ pub struct Tunnel {
     output: Arc<Output>,
     run: Option<Run>,
     synthetic: Option<SyntheticAddressPool>,
+    ingress: watch::Sender<Option<Arc<Ingress>>>,
 }
 
 impl Tunnel {
+    pub fn sockets(&self) -> SocketIngress {
+        SocketIngress(self.ingress.subscribe())
+    }
+
+    pub fn start_sockets(dialer: Dialer, config: TunnelConfig) -> io::Result<Self> {
+        Self::build(dialer, config, 1, false, false)
+    }
+
     pub fn start(dialer: Dialer, config: TunnelConfig) -> io::Result<(Self, PacketReceiver)> {
-        let tunnel = Self::build(dialer, config, 1, false)?;
+        let tunnel = Self::build(dialer, config, 1, false, true)?;
         let receiver = PacketReceiver(tunnel.output.clone(), 0);
         Ok((tunnel, receiver))
     }
@@ -58,7 +68,7 @@ impl Tunnel {
                 "invalid TUN writer count",
             ));
         }
-        let tunnel = Self::build(dialer, config, writers, tcp_offload)?;
+        let tunnel = Self::build(dialer, config, writers, tcp_offload, true)?;
         let receivers = (0..writers)
             .map(|index| PacketReceiver(tunnel.output.clone(), index))
             .collect();
@@ -70,6 +80,7 @@ impl Tunnel {
         config: TunnelConfig,
         writers: usize,
         tcp_offload: bool,
+        packets: bool,
     ) -> io::Result<Self> {
         let output = Output::new(config.output_capacity, writers, tcp_offload);
         let mut tunnel = Self {
@@ -77,13 +88,16 @@ impl Tunnel {
             output: output.clone(),
             run: None,
             synthetic: None,
+            ingress: watch::channel(None).0,
         };
         let config = tunnel.adopt_synthetic_pool(config);
         output.journal.configure(config.flow_log_capacity);
         output
             .metrics
             .set_default_server(config.router.default_proxy_id());
-        tunnel.run = Some(Run::start(tunnel.dialer.clone(), config, output.clone())?);
+        let run = Run::start(tunnel.dialer.clone(), config, output.clone(), packets)?;
+        tunnel.ingress.send_replace(Some(run.ingress.clone()));
+        tunnel.run = Some(run);
         Ok(tunnel)
     }
 
@@ -102,8 +116,8 @@ impl Tunnel {
     }
 
     pub fn input(&self, packet: &[u8]) {
-        if let Some(run) = &self.run {
-            run.stack.input(packet);
+        if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
+            stack.input(packet);
         }
     }
 
@@ -113,30 +127,33 @@ impl Tunnel {
         data: Vec<u8>,
         ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
     ) {
-        if let Some(run) = &self.run {
-            run.stack.input_owned_batch(data.into(), ranges);
+        if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
+            stack.input_owned_batch(data.into(), ranges);
         }
     }
 
     pub fn input_batch<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) {
-        if let Some(run) = &self.run {
-            run.stack.input_batch(packets);
+        if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
+            stack.input_batch(packets);
         }
     }
 
     pub fn stats(&self) -> TunnelStats {
         self.output.stats.snapshot(
-            self.run
-                .as_ref()
-                .map_or(0, |run| run.stack.active_connection_count()),
+            self.run.as_ref().map_or(0, |run| {
+                run.stack
+                    .as_ref()
+                    .map_or(0, |s| s.active_connection_count())
+                    + run.relay.socket_count()
+            }),
             self.output.backlog(),
         )
     }
 
     pub fn tcp_buffered_bytes(&self) -> usize {
-        self.run
-            .as_ref()
-            .map_or(0, |run| run.stack.tcp_buffered_bytes())
+        self.run.as_ref().map_or(0, |run| {
+            run.stack.as_ref().map_or(0, |s| s.tcp_buffered_bytes())
+        })
     }
 
     pub fn reset_stats(&self) {
@@ -227,7 +244,7 @@ impl Tunnel {
         let run = self.run.as_mut().ok_or_else(closed)?;
         let capacity = config.output_capacity;
         let output = self.output.next();
-        let replacement = Run::start(dialer.clone(), config, output.clone())?;
+        let replacement = Run::start(dialer.clone(), config, output.clone(), run.stack.is_some())?;
         output.reset(capacity);
         output
             .metrics
@@ -239,10 +256,12 @@ impl Tunnel {
         self.dialer = dialer;
         let previous = std::mem::replace(run, replacement);
         previous.stop().await;
+        self.ingress.send_replace(Some(run.ingress.clone()));
         Ok(())
     }
 
     pub async fn shutdown(&mut self) {
+        self.ingress.send_replace(None);
         self.output.close();
         if let Some(run) = self.run.take() {
             run.stop().await;
@@ -259,6 +278,7 @@ fn closed() -> io::Error {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        self.ingress.send_replace(None);
         self.output.close();
     }
 }
@@ -268,14 +288,20 @@ struct Run {
     config: TunnelConfig,
     relay: Arc<Relay>,
     client: ProxyClient,
-    stack: Arc<Stack>,
+    stack: Option<Arc<Stack>>,
+    ingress: Arc<Ingress>,
     timer: Option<thread::JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
     stop: Option<oneshot::Sender<()>>,
 }
 
 impl Run {
-    fn start(dialer: Dialer, config: TunnelConfig, output: Arc<Output>) -> io::Result<Self> {
+    fn start(
+        dialer: Dialer,
+        config: TunnelConfig,
+        output: Arc<Output>,
+        packets: bool,
+    ) -> io::Result<Self> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         if config.output_capacity < output.writer_count()
             || config.udp_buffer_budget > Semaphore::MAX_PERMITS
@@ -289,18 +315,27 @@ impl Run {
         let (udp, datagrams) = mpsc::channel(256);
         let relay = Arc::new(Relay::new(dialer, config.clone(), output.clone()));
         log_unresolved(&output, &config);
-        let ingress = Ingress {
+        let ingress = Arc::new(Ingress {
             relay: relay.clone(),
             budget: Arc::new(Semaphore::new(config.udp_buffer_budget)),
             budget_warning: Throttle::default(),
             tcp,
             udp,
+        });
+        let (stack, timer) = if packets {
+            let stack = Arc::new(Stack::with_clock(
+                config.stack.clone(),
+                ingress.clone(),
+                now,
+            ));
+            let timer_stack = stack.clone();
+            let timer = thread::Builder::new()
+                .name("anywhere-ip".into())
+                .spawn(move || timer_stack.run_timer())?;
+            (Some(stack), Some(timer))
+        } else {
+            (None, None)
         };
-        let stack = Arc::new(Stack::with_clock(config.stack.clone(), ingress, now));
-        let timer_stack = stack.clone();
-        let timer = thread::Builder::new()
-            .name("anywhere-ip".into())
-            .spawn(move || timer_stack.run_timer())?;
         let (stop, stopped) = oneshot::channel();
         let client = relay.client.clone();
         let worker = runtime.spawn(dispatch(relay.clone(), accepts, datagrams, stopped));
@@ -309,7 +344,8 @@ impl Run {
             relay,
             client,
             stack,
-            timer: Some(timer),
+            ingress,
+            timer,
             worker: Some(worker),
             stop: Some(stop),
         })
@@ -318,7 +354,9 @@ impl Run {
     fn cancel(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
-            self.stack.shutdown();
+            if let Some(stack) = &self.stack {
+                stack.shutdown();
+            }
         }
     }
 
@@ -339,12 +377,48 @@ impl Drop for Run {
     }
 }
 
-struct Ingress {
+enum Incoming {
+    Tun(PendingConnection),
+    Socket(Accepted),
+}
+
+#[derive(Debug)]
+pub(crate) struct Ingress {
     relay: Arc<Relay>,
     budget: Arc<Semaphore>,
     budget_warning: Throttle,
-    tcp: mpsc::Sender<PendingConnection>,
+    tcp: mpsc::Sender<Incoming>,
     udp: mpsc::Sender<Vec<Datagram>>,
+}
+
+impl Ingress {
+    pub(crate) fn accept_socket(&self, socket: Accepted) -> io::Result<()> {
+        self.tcp
+            .try_send(Incoming::Socket(socket))
+            .map_err(|error| {
+                self.relay.output.stats.failed.fetch_add(1, Relaxed);
+                match error {
+                    mpsc::error::TrySendError::Closed(_) => closed(),
+                    mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                }
+            })
+    }
+
+    pub(crate) fn datagram(
+        &self,
+        source: SocketAddr,
+        destination: Destination,
+        payload: &[u8],
+        route: Arc<ReturnPath>,
+    ) {
+        if let Ok(slot) = self.udp.try_reserve()
+            && let Some(data) = Datagram::socket(source, destination, payload, route, &self.budget)
+        {
+            slot.send(vec![data]);
+        } else {
+            self.relay.output.stats.dropped_udp.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 impl Handler for Ingress {
@@ -365,7 +439,7 @@ impl Handler for Ingress {
     }
 
     fn accept(&self, connection: PendingConnection) {
-        if self.tcp.try_send(connection).is_err() {
+        if self.tcp.try_send(Incoming::Tun(connection)).is_err() {
             self.relay.output.stats.failed.fetch_add(1, Relaxed);
         }
     }
@@ -408,12 +482,12 @@ fn log_unresolved(output: &Output, config: &TunnelConfig) {
 
 async fn dispatch(
     relay: Arc<Relay>,
-    mut accepts: mpsc::Receiver<PendingConnection>,
+    mut accepts: mpsc::Receiver<Incoming>,
     mut datagrams: mpsc::Receiver<Vec<Datagram>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut tcp = JoinSet::new();
-    let mut flows = JoinSet::<Flow>::new();
+    let mut flows = JoinSet::<Key>::new();
     let mut udp = UdpPlane::new(relay.clone());
     let max_connections = relay.config().stack.max_connections.max(1);
     loop {
@@ -421,11 +495,14 @@ async fn dispatch(
             _ = &mut stopped => break,
             () = relay.revalidate.notified() => udp.revalidate(),
             Some(connection) = accepts.recv(), if tcp.len() < max_connections => {
-                if let Some((stream, target)) = relay.accept(connection) {
-                    let relay = relay.clone();
-                    tcp.spawn(async move {
-                        relay.tcp(stream, target).await;
-                    });
+                let relay = relay.clone();
+                match connection {
+                    Incoming::Tun(pending) => if let Some((stream, target)) = relay.accept(pending) {
+                        tcp.spawn(async move { relay.tcp(stream, target).await; });
+                    },
+                    Incoming::Socket(socket) => {
+                        tcp.spawn(async move { relay.socket_tcp(socket).await; });
+                    }
                 }
             }
             Some(batch) = datagrams.recv() => {

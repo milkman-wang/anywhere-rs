@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -19,6 +19,7 @@ use tokio::time::{Instant, timeout};
 use crate::journal::{Meter, now};
 use crate::relay::{Action, Connection, PRESSURE_LOG_INTERVAL, Plan, Relay, Target, Throttle};
 use crate::sniff::{self, QuicProbe};
+use crate::socket::{Destination, ReturnPath};
 use crate::throughput_test::{THROUGHPUT_TEST_HOST, ThroughputTest};
 use crate::{Flow, FlowState, OutboundPacket, Protocol, Route, TunnelConfig};
 
@@ -34,18 +35,100 @@ const QUIC_BLOCK_IDLE: Duration = Duration::from_secs(30);
 const LOGGED_BLOCKS: usize = 4096;
 const LOGGED_DNS_REJECTS: usize = 4096;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    flow: Flow,
+    association: u64,
+    domain: Option<Arc<str>>,
+}
+
+enum Packet {
+    Tun(InboundDatagram),
+    Socket {
+        source: SocketAddr,
+        destination: Destination,
+        payload: Bytes,
+        route: Arc<ReturnPath>,
+    },
+}
+
+impl Packet {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Tun(packet) => packet.payload(),
+            Self::Socket { payload, .. } => payload,
+        }
+    }
+
+    fn key(&self) -> Key {
+        let (source, destination, association, domain) = match self {
+            Self::Tun(packet) => (packet.source(), packet.destination(), 0, None),
+            Self::Socket {
+                source,
+                destination,
+                route,
+                ..
+            } => (
+                *source,
+                destination.address(),
+                route.id,
+                destination.domain().cloned(),
+            ),
+        };
+        Key {
+            flow: Flow {
+                command: ProxyEndpointCommand::Udp,
+                source,
+                destination,
+            },
+            association,
+            domain,
+        }
+    }
+
+    fn unreachable(&self, reason: Unreachable) -> Option<OutboundPacket> {
+        match self {
+            Self::Tun(packet) => OutboundPacket::unreachable(reason, packet),
+            Self::Socket { .. } => None,
+        }
+    }
+}
+
 pub(crate) struct Datagram {
-    packet: InboundDatagram,
+    packet: Packet,
     _permit: OwnedSemaphorePermit,
     queued: Option<Instant>,
 }
 
 impl Datagram {
+    pub fn socket(
+        source: SocketAddr,
+        destination: Destination,
+        payload: &[u8],
+        route: Arc<ReturnPath>,
+        budget: &Arc<Semaphore>,
+    ) -> Option<Self> {
+        let permit = budget
+            .clone()
+            .try_acquire_many_owned((payload.len() + 48) as u32)
+            .ok()?;
+        Some(Self {
+            packet: Packet::Socket {
+                source,
+                destination,
+                payload: Bytes::copy_from_slice(payload),
+                route,
+            },
+            _permit: permit,
+            queued: None,
+        })
+    }
+
     pub fn new(packet: InboundDatagram, budget: &Arc<Semaphore>) -> Option<Self> {
         let cost = packet.payload().len() + 48;
         let permit = budget.clone().try_acquire_many_owned(cost as u32).ok()?;
         Some(Self {
-            packet,
+            packet: Packet::Tun(packet),
             _permit: permit,
             queued: None,
         })
@@ -95,24 +178,24 @@ impl Drop for Slot<'_> {
 
 #[derive(Default)]
 pub(crate) struct Shared {
-    blocks: Mutex<HashMap<Flow, Block>>,
+    blocks: Mutex<HashMap<Key, Block>>,
     sniffs: Gauge,
     resolutions: Gauge,
 }
 
 impl Shared {
-    fn blocks(&self) -> MutexGuard<'_, HashMap<Flow, Block>> {
+    fn blocks(&self) -> MutexGuard<'_, HashMap<Key, Block>> {
         self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn block(&self, flow: Flow, cause: Cause) {
+    fn block(&self, flow: Key, cause: Cause) {
         let mut blocks = self.blocks();
         if !blocks.contains_key(&flow)
             && blocks.len() >= QUIC_BLOCKS
             && let Some(oldest) = blocks
                 .iter()
                 .min_by_key(|(_, block)| block.deadline)
-                .map(|(flow, _)| *flow)
+                .map(|(flow, _)| flow.clone())
         {
             blocks.remove(&oldest);
         }
@@ -135,7 +218,7 @@ struct Entry {
 pub(crate) struct UdpPlane {
     relay: Arc<Relay>,
     shared: Arc<Shared>,
-    flows: HashMap<Flow, Entry>,
+    flows: HashMap<Key, Entry>,
     logged_blocks: HashSet<Flow>,
     logged_rejects: (u64, HashSet<String>),
     pressure: Throttle,
@@ -162,13 +245,15 @@ impl UdpPlane {
     }
 
     fn reply(&self, data: &Datagram, reason: Unreachable) {
-        if let Some(reply) = OutboundPacket::unreachable(reason, &data.packet) {
+        if let Some(reply) = data.packet.unreachable(reason) {
             self.relay.output.push(vec![reply]);
         }
     }
 
     fn reply_empty(&self, data: &Datagram) {
-        let packet = &data.packet;
+        let Packet::Tun(packet) = &data.packet else {
+            return;
+        };
         if let Ok(query) = DnsQuestion::parse(packet.payload())
             && let Some(response) = OutboundPacket::datagram(
                 &query.answer(&[], 0),
@@ -183,12 +268,13 @@ impl UdpPlane {
     fn forward_query(
         &mut self,
         config: &TunnelConfig,
-        flow: Flow,
+        key: Key,
         data: Datagram,
         upstream: IpAddr,
-        tasks: &mut JoinSet<Flow>,
+        tasks: &mut JoinSet<Key>,
     ) {
-        if let Some(entry) = self.flows.get(&flow) {
+        let flow = key.flow;
+        if let Some(entry) = self.flows.get(&key) {
             entry.push(data, &self.relay);
             return;
         }
@@ -215,7 +301,7 @@ impl UdpPlane {
         }
         target.domain = true;
         target.pinned = true;
-        self.spawn(flow, data, Protocol::Dns, false, target, tasks);
+        self.spawn(key, data, Protocol::Dns, false, target, tasks);
     }
 
     fn log_block(
@@ -274,25 +360,25 @@ impl UdpPlane {
         );
     }
 
-    fn reply_to_blocked(&self, flow: Flow, data: &Datagram, protocol: Protocol) -> bool {
+    fn reply_to_blocked(&self, key: &Key, data: &Datagram, protocol: Protocol) -> bool {
         let mut blocks = self.shared.blocks();
-        let Some(block) = blocks.get_mut(&flow) else {
+        let Some(block) = blocks.get_mut(key) else {
             return false;
         };
         let now = now();
         if now > block.deadline {
-            blocks.remove(&flow);
+            blocks.remove(key);
             return false;
         }
         if let Cause::Proxied(Some(host)) = &block.cause {
-            let port = flow.destination.port();
+            let port = key.flow.destination.port();
             let admitted = if protocol == Protocol::Quic {
                 self.relay.admits(Protocol::Quic, host, port, false)
             } else {
                 self.relay.is_quic_only(host, port)
             };
             if admitted {
-                blocks.remove(&flow);
+                blocks.remove(key);
                 return false;
             }
         }
@@ -309,10 +395,11 @@ impl UdpPlane {
         if self.flows.len() < config.max_udp_flows {
             return true;
         }
-        if let Some(victim) = self.relay.output.journal.evict(ProxyEndpointCommand::Udp)
-            && let Some(entry) = self.flows.remove(&victim)
-        {
-            entry.handle.abort();
+        if let Some(victim) = self.relay.output.journal.evict(ProxyEndpointCommand::Udp) {
+            // The journal cancelled the exact task. Multiple associations or
+            // hostnames can share the same address pair.
+            self.flows
+                .retain(|_, entry| entry.uplink.id.load(Relaxed) != victim);
             return true;
         }
         if self.pressure.note(PRESSURE_LOG_INTERVAL) {
@@ -325,54 +412,53 @@ impl UdpPlane {
         false
     }
 
-    pub fn accept(&mut self, data: Datagram, tasks: &mut JoinSet<Flow>) {
+    pub fn accept(&mut self, data: Datagram, tasks: &mut JoinSet<Key>) {
         let config = self.relay.config();
         let relay = self.relay.clone();
         let output = &relay.output;
         let packet = &data.packet;
-        let flow = Flow {
-            command: ProxyEndpointCommand::Udp,
-            source: packet.source(),
-            destination: packet.destination(),
-        };
+        let key = packet.key();
+        let flow = key.flow;
         let destination = flow.destination;
-        if ThroughputTest::intercepts(destination, &config) {
-            if let Some(entry) = self.flows.get(&flow) {
-                entry.push(data, &self.relay);
-            } else if output.throughput_test.is_armed() && self.make_room(&config) {
-                let target = Target::pinned(THROUGHPUT_TEST_HOST, Route::Direct);
-                self.spawn(flow, data, Protocol::Udp, false, target, tasks);
-            } else {
+        if matches!(packet, Packet::Tun(_)) {
+            if ThroughputTest::intercepts(destination, &config) {
+                if let Some(entry) = self.flows.get(&key) {
+                    entry.push(data, &self.relay);
+                } else if output.throughput_test.is_armed() && self.make_room(&config) {
+                    let target = Target::pinned(THROUGHPUT_TEST_HOST, Route::Direct);
+                    self.spawn(key, data, Protocol::Udp, false, target, tasks);
+                } else {
+                    self.reply(&data, Unreachable::Port);
+                }
+                return;
+            }
+            let resolver = config
+                .dns
+                .as_deref()
+                .and_then(|dns| dns.resolver())
+                .filter(|resolver| resolver.address == destination.ip());
+            if resolver.is_some() && destination.port() != 53 {
                 self.reply(&data, Unreachable::Port);
+                return;
             }
-            return;
-        }
-        let resolver = config
-            .dns
-            .as_deref()
-            .and_then(|dns| dns.resolver())
-            .filter(|resolver| resolver.address == destination.ip());
-        if resolver.is_some() && destination.port() != 53 {
-            self.reply(&data, Unreachable::Port);
-            return;
-        }
-        if destination.port() == 53
-            && let Some(dns) = &config.dns
-            && let Some(intercepted) =
-                dns.intercept(destination.ip(), packet.payload(), config.router.as_ref())
-            && let Some(response) =
-                OutboundPacket::datagram(&intercepted.answer, destination, flow.source)
-        {
-            output.stats.dns_answers.fetch_add(1, Relaxed);
-            if let Some((domain, matched)) = intercepted.rejected {
-                self.record_dns_reject(&config, flow, domain, matched);
+            if destination.port() == 53
+                && let Some(dns) = &config.dns
+                && let Some(intercepted) =
+                    dns.intercept(destination.ip(), packet.payload(), config.router.as_ref())
+                && let Some(response) =
+                    OutboundPacket::datagram(&intercepted.answer, destination, flow.source)
+            {
+                output.stats.dns_answers.fetch_add(1, Relaxed);
+                if let Some((domain, matched)) = intercepted.rejected {
+                    self.record_dns_reject(&config, flow, domain, matched);
+                }
+                output.push(vec![response]);
+                return;
             }
-            output.push(vec![response]);
-            return;
-        }
-        if let Some(resolver) = resolver {
-            self.forward_query(&config, flow, data, resolver.upstream, tasks);
-            return;
+            if let Some(resolver) = resolver {
+                self.forward_query(&config, key, data, resolver.upstream, tasks);
+                return;
+            }
         }
         let protocol = if destination.port() == 53 {
             Protocol::Dns
@@ -381,14 +467,14 @@ impl UdpPlane {
         };
         let quic = self
             .flows
-            .get(&flow)
+            .get(&key)
             .map_or(protocol == Protocol::Quic, |entry| entry.quic);
         if config.block_udp && destination.port() != 53 {
             self.block(&config, flow, &data, protocol);
             return;
         }
         if quic && config.quic_policy == QuicPolicy::Blocked {
-            self.shared.block(flow, Cause::Policy);
+            self.shared.block(key, Cause::Policy);
             self.block(&config, flow, &data, Protocol::Quic);
             return;
         }
@@ -396,17 +482,25 @@ impl UdpPlane {
             self.block(&config, flow, &data, protocol);
             return;
         }
-        if let Some(entry) = self.flows.get(&flow) {
+        if let Some(entry) = self.flows.get(&key) {
             entry.push(data, &self.relay);
             return;
         }
-        if self.reply_to_blocked(flow, &data, protocol) {
+        if self.reply_to_blocked(&key, &data, protocol) {
             return;
         }
-        if self.relay.rejects(&config, destination.ip()) {
-            return;
-        }
-        let target = self.relay.target(&config, destination.ip());
+        let target = match packet {
+            Packet::Tun(_) => {
+                if self.relay.rejects(&config, destination.ip()) {
+                    return;
+                }
+                self.relay.target(&config, destination.ip())
+            }
+            Packet::Socket { .. } => {
+                self.relay
+                    .socket_target(&config, destination, key.domain.as_deref())
+            }
+        };
         match &target.action {
             Action::Reject(rule_set) => {
                 output.stats.rejected.fetch_add(1, Relaxed);
@@ -430,36 +524,55 @@ impl UdpPlane {
             output.stats.dropped_udp.fetch_add(1, Relaxed);
             return;
         }
-        self.spawn(flow, data, protocol, quic, target, tasks);
+        self.spawn(key, data, protocol, quic, target, tasks);
     }
 
     fn spawn(
         &mut self,
-        flow: Flow,
+        key: Key,
         data: Datagram,
         protocol: Protocol,
         quic: bool,
         target: Target,
-        tasks: &mut JoinSet<Flow>,
+        tasks: &mut JoinSet<Key>,
     ) {
         let relay = self.relay.clone();
         let shared = self.shared.clone();
-        let uplink = Arc::new(Uplink::default());
+        let flow = key.flow;
+        let (reply, mut closed) = match &data.packet {
+            Packet::Tun(_) => (None, None),
+            Packet::Socket {
+                route, destination, ..
+            } => {
+                let Ok((socket, prefix)) = (route.open)(destination) else {
+                    relay.output.stats.failed.fetch_add(1, Relaxed);
+                    return;
+                };
+                (Some((socket, prefix)), Some(route.closed.clone()))
+            }
+        };
+        let uplink = Arc::new(Uplink {
+            reply,
+            ..Uplink::default()
+        });
         uplink.push(data, &relay);
         let receiver = uplink.clone();
+        let task_key = key.clone();
         let handle = tasks.spawn(async move {
             let meter = relay
                 .output
                 .journal
                 .start(flow, protocol, relay.config().udp_idle_timeout);
+            receiver.id.store(meter.id(), Relaxed);
             tokio::select! {
                 () = meter.cancelled() => (),
-                () = forward(&relay, &shared, flow, receiver, protocol, target, &meter) => (),
+                _ = async { closed.as_mut().unwrap().changed().await }, if closed.is_some() => (),
+                () = forward(&relay, &shared, &task_key, receiver, protocol, target, &meter) => (),
             }
-            flow
+            task_key
         });
         self.flows.insert(
-            flow,
+            key,
             Entry {
                 handle,
                 uplink,
@@ -478,7 +591,7 @@ impl UdpPlane {
             Cause::Rejected => true,
         });
         let mut closing = Vec::new();
-        for (flow, entry) in &self.flows {
+        for (key, entry) in &self.flows {
             if !entry.quic {
                 continue;
             }
@@ -486,13 +599,13 @@ impl UdpPlane {
             let cause = match (policy, routed) {
                 (QuicPolicy::Blocked, _) => Cause::Policy,
                 (QuicPolicy::Automatic, Some((true, host)))
-                    if !self.relay.is_quic_only(&host, flow.destination.port()) =>
+                    if !self.relay.is_quic_only(&host, key.flow.destination.port()) =>
                 {
                     Cause::Proxied(Some(host))
                 }
                 _ => continue,
             };
-            closing.push((*flow, cause));
+            closing.push((key.clone(), cause));
         }
         for (flow, cause) in closing {
             if let Some(entry) = self.flows.remove(&flow) {
@@ -503,7 +616,7 @@ impl UdpPlane {
         self.publish();
     }
 
-    pub fn remove(&mut self, flow: Flow, id: Id) {
+    pub fn remove(&mut self, flow: Key, id: Id) {
         if self
             .flows
             .get(&flow)
@@ -528,6 +641,8 @@ impl Entry {
 
 #[derive(Default)]
 struct Uplink {
+    reply: Option<(Arc<tokio::net::UdpSocket>, Vec<u8>)>,
+    id: std::sync::atomic::AtomicU64,
     queue: Mutex<Queue>,
     ready: Notify,
     routed: Mutex<Option<(bool, String)>>,
@@ -574,11 +689,7 @@ impl Uplink {
     }
 
     fn push(&self, mut data: Datagram, relay: &Relay) {
-        let flow = Flow {
-            command: ProxyEndpointCommand::Udp,
-            source: data.packet.source(),
-            destination: data.packet.destination(),
-        };
+        let flow = data.packet.key().flow;
         let mut queue = self.lock();
         let bytes = data.packet.payload().len();
         let mut lost = 0;
@@ -652,7 +763,7 @@ impl Uplink {
 
     fn reply_first(&self, relay: &Relay, reason: Unreachable) {
         if let Some(data) = self.lock().pop()
-            && let Some(reply) = OutboundPacket::unreachable(reason, &data.packet)
+            && let Some(reply) = data.packet.unreachable(reason)
         {
             relay.output.push(vec![reply]);
         }
@@ -662,12 +773,13 @@ impl Uplink {
 async fn forward(
     relay: &Relay,
     shared: &Shared,
-    flow: Flow,
+    key: &Key,
     queue: Arc<Uplink>,
     protocol: Protocol,
     target: Target,
     meter: &Meter<'_>,
 ) {
+    let flow = key.flow;
     let output = &relay.output;
     let config = relay.config();
     let mut sniffed = None;
@@ -694,7 +806,7 @@ async fn forward(
     {
         match relay.override_for(router.as_ref(), router.match_domain(host)) {
             Some(Action::Reject(rule_set)) => {
-                shared.block(flow, Cause::Rejected);
+                shared.block(key.clone(), Cause::Rejected);
                 relay.reject(meter, protocol, sniffed, rule_set);
                 return;
             }
@@ -737,7 +849,7 @@ async fn forward(
     {
         let relays = matches!(&decision.route, Route::Proxy(config) if config.relays_udp());
         if !relays || !relay.admits(Protocol::Quic, &host, flow.destination.port(), false) {
-            shared.block(flow, Cause::Proxied(relays.then(|| host.clone())));
+            shared.block(key.clone(), Cause::Proxied(relays.then(|| host.clone())));
             relay.reject(meter, protocol, policy_host, None);
             queue.reply_first(relay, Unreachable::Port);
             return;
@@ -817,9 +929,14 @@ async fn forward(
     };
     let download = async {
         let mut batch = Vec::new();
+        let mut framed = Vec::new();
         loop {
             if let Some(socket) = direct {
-                let room = output.room(0).await;
+                let room = if queue.reply.is_some() {
+                    BATCH_LIMIT
+                } else {
+                    output.room(0).await
+                };
                 if room == 0 {
                     return FlowState::Cancelled;
                 }
@@ -848,13 +965,29 @@ async fn forward(
                 }
             }
             for bytes in batch.drain(..) {
-                let Some(packet) = OutboundPacket::datagram(&bytes, flow.destination, flow.source)
-                else {
-                    output.stats.dropped_udp.fetch_add(1, Relaxed);
-                    continue;
-                };
-                if !output.send(packet).await {
-                    return FlowState::Cancelled;
+                if let Some((socket, header)) = &queue.reply {
+                    let payload = if header.is_empty() {
+                        &bytes[..]
+                    } else {
+                        framed.clear();
+                        framed.extend_from_slice(header);
+                        framed.extend_from_slice(&bytes);
+                        &framed[..]
+                    };
+                    if socket.send_to(payload, flow.source).await.is_err() {
+                        output.stats.dropped_udp.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                } else {
+                    let Some(packet) =
+                        OutboundPacket::datagram(&bytes, flow.destination, flow.source)
+                    else {
+                        output.stats.dropped_udp.fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    if !output.send(packet).await {
+                        return FlowState::Cancelled;
+                    }
                 }
                 if meter.download(bytes.len()) == 4 {
                     meter.set_limit(relay.config().udp_stream_timeout);

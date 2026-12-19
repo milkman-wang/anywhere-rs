@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
@@ -11,8 +12,8 @@ use anywhere_core::networking::protocols::core::{
 };
 use anywhere_core::networking::routing::{RouteMatch, RouteTarget};
 use anywhere_core::networking::transport::{
-    ByteTransport, DatagramTransport, DialResolution, Dialer, TcpTransport, UdpSourcePort,
-    UdpTransport,
+    ByteTransport, DatagramTransport, DialResolution, Dialer, TcpDirection, TcpTransport,
+    UdpSourcePort, UdpTransport,
 };
 use anywhere_core::settings::QuicPolicy;
 use anywhere_core::utilities::log_buffer::{LogEntry, LogLevel};
@@ -28,6 +29,7 @@ use tokio::time::timeout;
 use crate::journal::{Meter, now};
 use crate::output::Output;
 use crate::sniff::{self, Detection};
+use crate::socket::{Accepted, Inbound};
 use crate::throughput_test::{THROUGHPUT_TEST_HOST, ThroughputTest};
 use crate::{
     Decision, Flow, FlowState, Protocol, Route, Router, TunnelConfig, VlessUdpMode, shadowsocks,
@@ -108,6 +110,7 @@ pub(crate) struct Relay {
     source_ports: Mutex<HashMap<SocketAddr, Weak<UdpSourcePort>>>,
     shadowsocks: shadowsocks::Pool,
     rejected: Mutex<RejectedIps>,
+    socket_connections: AtomicUsize,
     tcp_connections: AtomicUsize,
     tcp_pressure: Throttle,
 }
@@ -161,6 +164,7 @@ impl Relay {
             source_ports: Mutex::default(),
             shadowsocks: shadowsocks::Pool::default(),
             rejected: Mutex::default(),
+            socket_connections: AtomicUsize::new(0),
             tcp_connections: AtomicUsize::new(0),
             tcp_pressure: Throttle::default(),
         }
@@ -309,6 +313,11 @@ impl Relay {
                 lookup: matched.is_none() && router.falls_back_to_ip(),
             };
         }
+        self.ip_target(router, ip)
+    }
+
+    fn ip_target(&self, router: &dyn Router, ip: IpAddr) -> Target {
+        let version = router.version();
         let action = self.action(router, router.match_ip(ip));
         if matches!(action, Action::Reject(_)) {
             let mut rejected = self.rejected.lock().unwrap_or_else(PoisonError::into_inner);
@@ -730,38 +739,101 @@ impl Relay {
         })
     }
 
+    pub fn socket_count(&self) -> usize {
+        self.socket_connections.load(Relaxed)
+    }
+
+    pub fn socket_target(
+        &self,
+        config: &TunnelConfig,
+        address: SocketAddr,
+        domain: Option<&str>,
+    ) -> Target {
+        let Some(domain) = domain else {
+            return self.ip_target(config.router.as_ref(), address.ip());
+        };
+        let router = config.router.as_ref();
+        let matched = router.match_domain(domain);
+        Target {
+            host: domain.to_owned(),
+            domain: true,
+            pinned: false,
+            action: self.action(router, matched),
+            lookup: matched.is_none() && router.falls_back_to_ip(),
+        }
+    }
+
+    pub async fn socket_tcp(&self, socket: Accepted) {
+        let _counted = Counted::new(&self.socket_connections);
+        let flow = Flow {
+            command: ProxyEndpointCommand::Tcp,
+            source: socket.source,
+            destination: socket.destination.address(),
+        };
+        let target = self.socket_target(
+            &self.config(),
+            flow.destination,
+            socket.destination.domain().map(AsRef::as_ref),
+        );
+        self.forward_tcp(Inbound::Socket(socket), flow, target)
+            .await;
+    }
+
     pub async fn tcp(&self, stream: TcpStream, target: Target) {
-        let stream = Arc::new(stream);
         let flow = Flow {
             command: ProxyEndpointCommand::Tcp,
             source: stream.source(),
             destination: stream.destination(),
         };
+        self.forward_tcp(Inbound::Tun(Arc::new(stream)), flow, target)
+            .await;
+    }
+
+    async fn forward_tcp(&self, stream: Inbound, flow: Flow, target: Target) {
         let _counted = Counted::new(&self.tcp_connections);
         let meter = self
             .output
             .journal
             .start(flow, Protocol::Tcp, self.config().tcp_idle_timeout);
-        meter.attach(&stream);
+        if let Inbound::Tun(tun) = &stream {
+            meter.attach(tun);
+        }
         tokio::select! {
             () = meter.cancelled() => stream.abort(),
             () = self.tcp_inner(&stream, flow, target, &meter) => (),
         }
     }
 
-    async fn tcp_inner(&self, stream: &TcpStream, flow: Flow, target: Target, meter: &Meter<'_>) {
+    async fn tcp_inner(&self, stream: &Inbound, flow: Flow, target: Target, meter: &Meter<'_>) {
         let mut seed = Vec::new();
-        let detection = if self.config().sniffing && !target.domain && !target.pinned {
+        // A CONNECT client waits for the dial result before sending its first payload.
+        let detection = if !matches!(stream, Inbound::Socket(Accepted { reply: Some(_), .. }))
+            && self.config().sniffing
+            && !target.domain
+            && !target.pinned
+        {
             sniff::tcp(stream, &mut seed).await
         } else {
             Detection::new(Protocol::Tcp)
         };
-        if !stream.is_open() {
+        if !stream.open() {
             return;
         }
         let domain = target.domain();
-        let Action::Route(mut decision) = target.action else {
-            return;
+        let mut decision = match target.action {
+            Action::Route(decision) => decision,
+            Action::Reject(rule) => {
+                self.reject(meter, detection.protocol, domain, rule);
+                stream.deny().await;
+                return;
+            }
+            Action::Unreachable => {
+                meter.finish(FlowState::Unreachable);
+                stream
+                    .respond(Err(io::ErrorKind::HostUnreachable.into()))
+                    .await;
+                return;
+            }
         };
         let router = self.config().router.clone();
         let mut overridden = false;
@@ -771,7 +843,7 @@ impl Relay {
             match self.override_for(router.as_ref(), router.match_domain(host)) {
                 Some(Action::Reject(rule_set)) => {
                     self.reject(meter, detection.protocol, detection.host, rule_set);
-                    stream.abandon();
+                    stream.deny().await;
                     return;
                 }
                 Some(Action::Route(sniffed)) => {
@@ -783,13 +855,13 @@ impl Relay {
         }
         if target.lookup && !overridden {
             let matched = self.resolve_ip_rule(router.as_ref(), &target.host).await;
-            if !stream.is_open() {
+            if !stream.open() {
                 return;
             }
             match self.override_for(router.as_ref(), matched) {
                 Some(Action::Reject(rule_set)) => {
                     self.reject(meter, detection.protocol, domain, rule_set);
-                    stream.abandon();
+                    stream.deny().await;
                     return;
                 }
                 Some(Action::Route(resolved)) => decision = resolved,
@@ -813,23 +885,63 @@ impl Relay {
                     AnywhereError::Dns(DnsError::ResolutionFailed { .. })
                 ) =>
             {
-                if seed.starts_with(&[0x16, 0x03]) {
-                    let _ = stream.try_send(&TLS_ALERT);
+                if let Inbound::Tun(tun) = stream {
+                    if seed.starts_with(&[0x16, 0x03]) {
+                        let _ = tun.try_send(&TLS_ALERT);
+                    }
+                    tun.close_discarding_received();
+                } else {
+                    stream
+                        .respond(Err(io::ErrorKind::HostUnreachable.into()))
+                        .await;
                 }
-                stream.close_discarding_received();
                 return;
             }
-            Err(_) => {
+            Err((reason, error)) => {
+                let kind = match reason {
+                    Unreachable::Port => io::ErrorKind::PermissionDenied,
+                    Unreachable::Host => error
+                        .as_ref()
+                        .and_then(|e| e.root().posix_errno())
+                        .map(|code| io::Error::from_raw_os_error(code).kind())
+                        .unwrap_or(io::ErrorKind::HostUnreachable),
+                    Unreachable::Network => io::ErrorKind::NetworkUnreachable,
+                };
+                stream.respond(Err(kind.into())).await;
                 stream.abort();
                 return;
             }
         };
+        if let Inbound::Socket(socket) = stream
+            && socket.reply.is_some()
+        {
+            let bound = match &remote {
+                Connection::Tcp(tcp) => tcp.stream().ok().and_then(|s| s.local_addr().ok()),
+                _ => None,
+            };
+            if !stream
+                .respond(Ok(bound.unwrap_or_else(|| SocketAddr::from(([0; 4], 0)))))
+                .await
+            {
+                meter.finish(FlowState::RelayError);
+                return;
+            }
+        }
         let upload = async {
+            let mut buffer = bytes::BytesMut::new();
             loop {
+                if seed.is_empty()
+                    && let Inbound::Socket(socket) = stream
+                    && let Some(tcp) = remote.direct_tcp(TcpDirection::Upload)
+                {
+                    return self
+                        .copy_tcp(socket, tcp, &remote, TcpDirection::Upload, meter)
+                        .await;
+                }
                 let data = if !seed.is_empty() {
                     Bytes::from(std::mem::take(&mut seed))
                 } else {
-                    match stream.receive_bytes().await {
+                    match stream.receive(&mut buffer).await {
                         Ok(Some(data)) => data,
                         Ok(None) => return remote.shutdown_write(),
                         Err(_) => return false,
@@ -840,23 +952,32 @@ impl Relay {
                     self.report_failure(LogScope::TCP, "Send failed", &endpoint, &error, meter);
                     return false;
                 }
-                stream.consume(len);
+                if let Inbound::Tun(tun) = stream {
+                    tun.consume(len);
+                }
                 self.output.stats.uploaded.fetch_add(len as u64, Relaxed);
                 meter.upload(len);
             }
         };
         let download = async {
-            if !self.output.tcp_offload
+            if let Inbound::Tun(stream) = stream
+                && !self.output.tcp_offload
                 && let Connection::Tcp(socket) = &remote
             {
                 return self.fill_download(socket, stream, &endpoint, meter).await;
             }
             loop {
+                if let Inbound::Socket(socket) = stream
+                    && let Some(tcp) = remote.direct_tcp(TcpDirection::Download)
+                {
+                    return self
+                        .copy_tcp(socket, tcp, &remote, TcpDirection::Download, meter)
+                        .await;
+                }
                 let data = match remote.receive().await {
                     Ok(Some(data)) => data,
                     Ok(None) => {
-                        stream.shutdown_write();
-                        return true;
+                        return stream.finish();
                     }
                     Err(error) => {
                         self.report_failure(
@@ -868,6 +989,20 @@ impl Relay {
                         );
                         return false;
                     }
+                };
+                let stream = match stream {
+                    Inbound::Socket(s) => {
+                        if crate::copy::write(&s.stream, &data).await.is_err() {
+                            return false;
+                        }
+                        self.output
+                            .stats
+                            .downloaded
+                            .fetch_add(data.len() as u64, Relaxed);
+                        meter.download(data.len());
+                        continue;
+                    }
+                    Inbound::Tun(stream) => stream,
                 };
                 let mut remaining = data;
                 while !remaining.is_empty() {
@@ -907,7 +1042,16 @@ impl Relay {
             }
             Some((_, false)) => false,
             Some((uploaded, true)) => {
-                if !matches!(remote, Connection::Tcp(_)) {
+                // Framed proxies may have no half-close. Once Vision is direct,
+                // keep the same idle timeout as a plain TCP connection.
+                let ended = if uploaded {
+                    TcpDirection::Upload
+                } else {
+                    TcpDirection::Download
+                };
+                if matches!(remote, Connection::Proxy(_))
+                    && (matches!(stream, Inbound::Tun(_)) || remote.direct_tcp(ended).is_none())
+                {
                     meter.set_limit(Duration::from_secs(1));
                 }
                 tokio::select! {
@@ -918,7 +1062,9 @@ impl Relay {
             }
         };
         if clean {
-            stream.shutdown_write();
+            if let Inbound::Tun(tun) = stream {
+                tun.shutdown_write();
+            }
             meter.finish(FlowState::Closed);
         } else {
             stream.abort();
@@ -940,6 +1086,46 @@ impl From<ConnectionError> for Fill {
 }
 
 impl Relay {
+    async fn copy_tcp(
+        &self,
+        local: &Accepted,
+        tcp: &TcpTransport,
+        remote: &Connection,
+        direction: TcpDirection,
+        meter: &Meter<'_>,
+    ) -> bool {
+        let Ok(peer) = tcp.stream() else {
+            return false;
+        };
+        let (source, destination) = match direction {
+            TcpDirection::Upload => (&local.stream, &*peer),
+            TcpDirection::Download => (&*peer, &local.stream),
+        };
+        let stats = &self.output.stats;
+        let progress = |n: usize, spliced: bool| {
+            if spliced {
+                stats.spliced.fetch_add(n as u64, Relaxed);
+            }
+            if let Connection::Proxy(proxy) = remote {
+                proxy.record_transfer(direction, n);
+            }
+            match direction {
+                TcpDirection::Upload => {
+                    stats.uploaded.fetch_add(n as u64, Relaxed);
+                    meter.upload(n);
+                }
+                TcpDirection::Download => {
+                    stats.downloaded.fetch_add(n as u64, Relaxed);
+                    meter.download(n);
+                }
+            }
+        };
+        tokio::select! {
+            () = tcp.cancelled() => false,
+            result = crate::copy::copy(source,destination,progress) => result.is_ok() && crate::copy::finish(destination),
+        }
+    }
+
     async fn fill_download(
         &self,
         socket: &TcpTransport,
@@ -1001,6 +1187,14 @@ pub(crate) enum Connection {
 }
 
 impl Connection {
+    fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
+        match self {
+            Self::Tcp(socket) => Some(socket),
+            Self::Proxy(proxy) => proxy.direct_tcp(direction),
+            Self::Udp { .. } => None,
+        }
+    }
+
     pub async fn send_datagram(&self, data: &[u8]) -> Result<()> {
         if let Self::Udp { socket, .. } = self
             && socket.try_send(data)?

@@ -12,7 +12,11 @@ anywhere-core.workspace = true
 anywhere-ip.workspace = true
 anywhere-quic.workspace = true
 bytes = "1"
+socket2 = "0.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["pipe"] }
 
 [lints]
 workspace = true
