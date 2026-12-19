@@ -1,30 +1,54 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 mod device;
+mod port;
 mod profile;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod vnet;
 
 use std::collections::VecDeque;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anywhere_core::networking::transport::{ConnectionMetrics, Dialer, TrafficLedger};
 use anywhere_core::utilities::log_buffer::LogBuffer;
 use anywhere_engine::{
-    FlowReport, PacketReceiver, ThroughputTest, Tunnel, TunnelConfig, TunnelStats,
+    FlowReport, OutboundPacket, PacketReceiver, ThroughputTest, Tunnel, TunnelConfig, TunnelStats,
 };
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
+pub use port::PacketPort;
 pub use profile::{ResolverHandle, TunnelProfile};
 
+#[derive(Clone, Copy, Default)]
+enum Format {
+    #[default]
+    Raw,
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    Vnet,
+}
+
+// 每个槽恰有一个写任务。批末发布，采样无需锁住输出队列。
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct WriteStats {
+    pub frames: AtomicU64,
+    pub chunks: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
 const RESTART_INTERVAL: Duration = Duration::from_secs(2);
+const BATCH: usize = 32;
 
 type Reply<T> = oneshot::Sender<io::Result<T>>;
 type Completion = Option<Result<(), Arc<io::Error>>>;
@@ -32,7 +56,7 @@ type Completion = Option<Result<(), Arc<io::Error>>>;
 enum Command {
     Switch(Option<Dialer>, Box<TunnelConfig>, Reply<()>),
     Update(Box<TunnelConfig>, Reply<()>),
-    Adopt(OwnedFd, Reply<()>),
+    Adopt(Link, Reply<()>),
     PathChanged(Reply<()>),
     Stats(Reply<TunnelStats>),
     TcpBuffered(Reply<usize>),
@@ -51,12 +75,92 @@ pub struct TunDevice {
     traffic: TrafficLedger,
     logs: LogBuffer,
     throughput_test: ThroughputTest,
-    writes: Arc<[device::WriteStats]>,
+    writes: Arc<[WriteStats]>,
+}
+
+enum Link {
+    #[cfg(unix)]
+    Fd(OwnedFd),
+    Port(Arc<dyn PacketPort>),
+}
+
+impl Link {
+    fn register(self, _format: Format) -> io::Result<(Reader, Writer)> {
+        match self {
+            #[cfg(unix)]
+            Self::Fd(fd) => {
+                let fd = Arc::new(device::register(fd)?);
+                Ok((
+                    Reader::Fd(fd.clone(), device::Ingress::new(_format)),
+                    Writer::Fd(fd),
+                ))
+            }
+            Self::Port(port) => {
+                let (reader, writer) = port::register(port)?;
+                Ok((Reader::Port(reader), Writer::Port(writer)))
+            }
+        }
+    }
+}
+
+enum Reader {
+    #[cfg(unix)]
+    Fd(Arc<AsyncFd<OwnedFd>>, device::Ingress),
+    Port(port::Reader),
+}
+
+impl Reader {
+    fn reads(&self, link: &Link) -> bool {
+        matches!((self, link), (Self::Port(reader), Link::Port(port)) if reader.reads(port))
+    }
+
+    async fn receive(&mut self, tunnel: &Tunnel) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Fd(fd, ingress) => ingress.read_batch(fd.readable().await?, tunnel),
+            Self::Port(reader) => reader.receive(tunnel).await,
+        }
+    }
+
+    async fn close(self) {
+        match self {
+            #[cfg(unix)]
+            Self::Fd(..) => {}
+            Self::Port(reader) => reader.close().await,
+        }
+    }
+}
+
+enum Writer {
+    #[cfg(unix)]
+    Fd(Arc<AsyncFd<OwnedFd>>),
+    Port(port::Writer),
+}
+
+impl Writer {
+    async fn step(
+        &self,
+        output: &mut PacketReceiver,
+        _format: Format,
+        _stats: &WriteStats,
+        pending: &mut VecDeque<OutboundPacket>,
+    ) -> io::Result<bool> {
+        if pending.is_empty() {
+            return Ok(output.recv_into(pending, BATCH).await);
+        }
+        match self {
+            #[cfg(unix)]
+            Self::Fd(fd) => device::write_batch(fd.writable().await?, pending, _format, _stats),
+            Self::Port(writer) => writer.send(pending).await,
+        }?;
+        Ok(true)
+    }
 }
 
 impl TunDevice {
+    #[cfg(unix)]
     pub fn start(fd: OwnedFd, dialer: Dialer, config: TunnelConfig) -> io::Result<Self> {
-        Self::start_driver(fd, dialer, config, device::Format::Raw, 0)
+        Self::start_driver(fd, dialer, config, Format::Raw, 0)
     }
 
     #[cfg(target_os = "linux")]
@@ -67,28 +171,43 @@ impl TunDevice {
         vnet: bool,
         writers: usize,
     ) -> io::Result<Self> {
-        let format = if vnet {
-            device::Format::Vnet
-        } else {
-            device::Format::Raw
-        };
+        let format = if vnet { Format::Vnet } else { Format::Raw };
         Self::start_driver(fd, dialer, config, format, writers)
     }
 
+    #[cfg(unix)]
     fn start_driver(
         fd: OwnedFd,
         dialer: Dialer,
         config: TunnelConfig,
-        format: device::Format,
+        format: Format,
+        writers: usize,
+    ) -> io::Result<Self> {
+        Self::launch(Link::Fd(fd), dialer, config, format, writers)
+    }
+
+    pub fn start_port(
+        port: Arc<dyn PacketPort>,
+        dialer: Dialer,
+        config: TunnelConfig,
+    ) -> io::Result<Self> {
+        Self::launch(Link::Port(port), dialer, config, Format::Raw, 0)
+    }
+
+    fn launch(
+        link: Link,
+        dialer: Dialer,
+        config: TunnelConfig,
+        format: Format,
         writers: usize,
     ) -> io::Result<Self> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
-        let device = device::register(fd)?;
+        let (mut reader, writer) = link.register(format)?;
         let (mut tunnel, mut outputs) = Tunnel::start_with_offload(
             dialer,
             config,
             writers.max(1),
-            !matches!(format, device::Format::Raw),
+            !matches!(format, Format::Raw),
         )?;
         let output = if writers == 0 { outputs.pop() } else { None };
         let metrics = tunnel.connection_metrics().clone();
@@ -98,13 +217,20 @@ impl TunDevice {
         let (commands, receiver) = mpsc::channel(32);
         let (cancel, cancelled) = watch::channel(false);
         let (done, completion) = watch::channel(None);
-        let writes: Arc<[_]> = (0..writers.max(1))
-            .map(|_| device::WriteStats::default())
-            .collect();
+        let writes: Arc<[_]> = (0..writers.max(1)).map(|_| WriteStats::default()).collect();
         let counters = writes.clone();
         runtime.spawn(async move {
-            let driver = Driver::new(device, format, outputs, counters);
-            let result = run(driver, &mut tunnel, output, receiver, cancelled).await;
+            let driver = Driver::new(writer, format, outputs, counters);
+            let result = run(
+                &mut reader,
+                driver,
+                &mut tunnel,
+                output,
+                receiver,
+                cancelled,
+            )
+            .await;
+            reader.close().await;
             tunnel.shutdown().await;
             done.send_replace(Some(result.map_err(Arc::new)));
         });
@@ -120,6 +246,7 @@ impl TunDevice {
         })
     }
 
+    #[cfg(unix)]
     pub fn start_borrowed(
         fd: BorrowedFd<'_>,
         dialer: Dialer,
@@ -181,8 +308,15 @@ impl TunDevice {
             .await
     }
 
+    #[cfg(unix)]
     pub async fn adopt(&self, fd: OwnedFd) -> io::Result<()> {
-        self.request(|reply| Command::Adopt(fd, reply)).await
+        self.request(|reply| Command::Adopt(Link::Fd(fd), reply))
+            .await
+    }
+
+    pub async fn adopt_port(&self, port: Arc<dyn PacketPort>) -> io::Result<()> {
+        self.request(|reply| Command::Adopt(Link::Port(port), reply))
+            .await
     }
 
     pub async fn path_changed(&self) -> io::Result<()> {
@@ -260,25 +394,23 @@ async fn restart(
     }
 }
 
-type Device = Arc<AsyncFd<OwnedFd>>;
-
 struct Driver {
-    fd: Device,
-    format: device::Format,
-    changes: watch::Sender<(Device, u64)>,
+    writer: Arc<Writer>,
+    format: Format,
+    changes: watch::Sender<(Arc<Writer>, u64)>,
     writers: JoinSet<io::Result<()>>,
-    writes: Arc<[device::WriteStats]>,
+    writes: Arc<[WriteStats]>,
 }
 
 impl Driver {
     fn new(
-        fd: AsyncFd<OwnedFd>,
-        format: device::Format,
+        writer: Writer,
+        format: Format,
         outputs: Vec<PacketReceiver>,
-        writes: Arc<[device::WriteStats]>,
+        writes: Arc<[WriteStats]>,
     ) -> Self {
-        let fd = Arc::new(fd);
-        let (changes, _) = watch::channel((fd.clone(), 0));
+        let writer = Arc::new(writer);
+        let (changes, _) = watch::channel((writer.clone(), 0));
         let mut writers = JoinSet::new();
         for (index, output) in outputs.into_iter().enumerate() {
             writers.spawn(write_loop(
@@ -290,7 +422,7 @@ impl Driver {
             ));
         }
         Self {
-            fd,
+            writer,
             format,
             changes,
             writers,
@@ -305,14 +437,14 @@ impl Driver {
 }
 
 async fn write_loop(
-    mut changes: watch::Receiver<(Device, u64)>,
+    mut changes: watch::Receiver<(Arc<Writer>, u64)>,
     mut output: PacketReceiver,
-    format: device::Format,
-    writes: Arc<[device::WriteStats]>,
+    format: Format,
+    writes: Arc<[WriteStats]>,
     index: usize,
 ) -> io::Result<()> {
-    let mut pending = VecDeque::with_capacity(device::BATCH);
-    let (mut fd, mut generation) = changes.borrow_and_update().clone();
+    let mut pending = VecDeque::with_capacity(BATCH);
+    let (mut writer, mut generation) = changes.borrow_and_update().clone();
     loop {
         tokio::select! {
             biased;
@@ -322,24 +454,23 @@ async fn write_loop(
                 if next.1 != generation {
                     pending.clear();
                 }
-                (fd, generation) = next.clone();
+                (writer, generation) = next.clone();
             }
-            available = output.recv_into(&mut pending, device::BATCH), if pending.is_empty() => {
-                if !available { return Ok(()); }
+            result = writer.step(&mut output, format, &writes[index], &mut pending) => {
+                if !result? { return Ok(()); }
             }
-            ready = fd.writable(), if !pending.is_empty() => device::write_batch(ready?, &mut pending, format, &writes[index])?,
         }
     }
 }
 
 async fn run(
+    reader: &mut Reader,
     mut driver: Driver,
     tunnel: &mut Tunnel,
     mut output: Option<PacketReceiver>,
     mut commands: mpsc::Receiver<Command>,
     mut cancel: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let mut input = device::Ingress::new(driver.format);
     let mut pending = VecDeque::new();
     let mut replacement = None;
     let mut restarted: Option<Instant> = None;
@@ -347,10 +478,12 @@ async fn run(
     let mut due = Instant::now();
     while !*cancel.borrow() {
         if let Some(adopted) = replacement.take() {
-            driver.fd = Arc::new(adopted);
+            let (next, writer) = adopted;
+            *reader = next;
+            driver.writer = Arc::new(writer);
             driver
                 .changes
-                .send_modify(|(fd, _)| *fd = driver.fd.clone());
+                .send_modify(|(fd, _)| *fd = driver.writer.clone());
         }
         tokio::select! {
             _ = cancel.changed() => break,
@@ -386,10 +519,16 @@ async fn run(
                     };
                     let _ = reply.send(result);
                 }
-                Some(Command::Adopt(adopted, reply)) => {
-                    let result = device::register(adopted).map(|registered| {
-                        replacement = Some(registered);
-                    });
+                Some(Command::Adopt(link, reply)) => {
+                    let result = if matches!(link, Link::Port(_)) && (!driver.writers.is_empty() || !matches!(driver.format, Format::Raw)) {
+                        Err(io::Error::new(io::ErrorKind::InvalidInput, "packet ports require a single raw packet queue"))
+                    } else if reader.reads(&link) {
+                        Ok(())
+                    } else {
+                        link.register(driver.format).map(|registered| {
+                            replacement = Some(registered);
+                        })
+                    };
                     let _ = reply.send(result);
                 }
                 Some(Command::PathChanged(reply)) => {
@@ -409,18 +548,16 @@ async fn run(
             result = driver.writers.join_next(), if !driver.writers.is_empty() => {
                 return result.unwrap()?;
             }
-            ready = driver.fd.readable() => input.read_batch(ready?, tunnel)?,
-            available = async { output.as_mut().unwrap().recv_into(&mut pending, device::BATCH).await },
-                if output.is_some() && pending.is_empty() => {
-                if !available { break; }
+            result = reader.receive(tunnel) => result?,
+            result = async { driver.writer.step(output.as_mut().unwrap(), driver.format, &driver.writes[0], &mut pending).await }, if output.is_some() => {
+                if !result? { break; }
             }
-            ready = driver.fd.writable(), if !pending.is_empty() => device::write_batch(ready?, &mut pending, driver.format, &driver.writes[0])?,
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use anywhere_core::networking::transport::SystemPlatform;
@@ -430,9 +567,7 @@ mod tests {
     // 用保留包边界的本地描述符验证读写、换代和关闭，不需要 TUN 权限或外部端口。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raw_and_parallel_vnet_round_trip() {
-        for (format, writers, prefix) in
-            [(device::Format::Raw, 0, 0), (device::Format::Vnet, 2, 10)]
-        {
+        for (format, writers, prefix) in [(Format::Raw, 0, 0), (Format::Vnet, 2, 10)] {
             let (tun, peer) = UnixDatagram::pair().unwrap();
             peer.set_nonblocking(true).unwrap();
             let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
@@ -474,5 +609,5 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ipv6_tests;

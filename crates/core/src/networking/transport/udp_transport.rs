@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use bytes::Bytes;
+use rustix::fd::AsFd;
 use rustix::io::Errno;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::io::Interest;
@@ -508,7 +508,7 @@ fn queued_error(socket: &UdpSocket, peer: SocketAddr) -> io::Result<QueuedError>
 
 fn protected_socket(dialer: &Dialer, peer: SocketAddr) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
-    dialer.protect(socket.as_fd())?;
+    dialer.protect(socket.as_fd(), peer.ip())?;
     Ok(socket)
 }
 
@@ -531,6 +531,16 @@ fn bind_quic(dialer: &Dialer, socket: &Socket, peer: SocketAddr) -> io::Result<S
         setsockopt(socket, sockopt::Ipv6RecvErr, &true)?;
     }
     route.peer_addr()
+}
+
+#[cfg(unix)]
+fn share_port(socket: &Socket) -> io::Result<()> {
+    socket.set_reuse_port(true)
+}
+
+#[cfg(not(unix))]
+fn share_port(_: &Socket) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn open(
@@ -560,7 +570,7 @@ fn open(
             .retain(|_, socket| socket.strong_count() != 0);
         if bindings.peers.contains_key(&peer)
             || (peer.is_ipv6() && socket.set_only_v6(true).is_err())
-            || socket.set_reuse_port(true).is_err()
+            || share_port(&socket).is_err()
         {
             return None;
         }

@@ -7,7 +7,7 @@ The Rust libraries of Anywhere for multi-platform.
 | `anywhere-core` | [Models, settings, protocols, DNS and routing](crates/core/src/lib.rs) |
 | `anywhere-data` | [Catalog, subscriptions and updates](crates/data/src/lib.rs) |
 | `anywhere-engine` | [Packet tunnel and forwarding](crates/engine/src/lib.rs) |
-| `anywhere-platform` | [TUN descriptor and configuration](crates/platform/src/lib.rs) |
+| `anywhere-platform` | [TUN descriptor, packet port and configuration](crates/platform/src/lib.rs) |
 | `anywhere-android` | [UniFFI exports](crates/android/src/lib.rs) and [Android integration](crates/android/README.md) |
 | `anywhere-bindgen` | [Kotlin binding generator](crates/bindgen/src/main.rs) |
 | `anywhere-ip` | [User-space TCP/IP stack for TUN devices](crates/ip/README.md) |
@@ -18,7 +18,7 @@ All crates share the workspace version. 除 `anywhere-crypto` 的 BoringSSL 绑�
 
 ## Build
 
-Use Rust 1.88 or newer, CMake, a C/C++ compiler and libclang.
+Use Rust 1.89 or newer, CMake, a C/C++ compiler and libclang.
 
 ```sh
 cargo build --locked --release -p anywhere-platform --bin anywhere-tun
@@ -60,6 +60,10 @@ anywhere-tun --proxy node.json --settings settings.json --tun psw-tun --vnet-hdr
 - Linux HY2 默认从每流 1 MiB、每连接 1.5 MiB 的接收窗口起步，按消费速度和 RTT 增长到最多 12 和 24 MiB，每流发送缓冲上限为 4 MiB。窗口是流控额度，内存按需分配。可用 `SIGUSR1` 查看 `quic[].largestStreamWindow` 和 `receiveWindow`（字节）。
 - 对照测试时，取消设置 `ANYWHERE_HY2_BUFFERS` 使用默认值。设为 `small` 恢复第七轮的小窗口，初值相同，每流和每连接接收上限分别为 2 和 3 MiB，每流发送上限为 2 MiB。设为 `legacy` 恢复第六轮参数，BBR 每流接收从 2 增至 4 MiB、每连接固定 8 MiB，Brutal 分别固定为 2 和 4 MiB，两者每流发送上限均为 4 MiB。
 - 用 `SIGUSR1` 查看 `hy2Connections`，按 `quic[].hy2PoolId` 分组，对比每个 `id` 的 `packetsReceived` 和 `packetsSent` 增量。`udp.groEnabled` 表示内核接受了设置。同一 socket 上的 `ΔrecvSegments / ΔrecvMessages` 大于 1 才表示采样期间确实有合并，`ΔgsoSegments` 表示通过 GSO 发出的原始数据报数。
+
+On Windows there is no TUN descriptor. The host app implements [`PacketPort`](crates/platform/src/port.rs) for a Wintun session and starts the tunnel with `TunDevice::start_port`. The device calls `receive` on its own thread: it blocks until packets arrive and returns how many it delivered, or `Ok(0)` once the port is closed. `close` must wake a blocked `receive`. `try_send` never blocks and returns `WouldBlock` while the send ring is full. The device closes the port when it stops or adopts another one, and `wait` returns only after the device has released the port.
+
+The platform's `protect` hook receives a borrowed socket, through `rustix::fd`, to pin outbound sockets to the physical interface; sockets to loopback addresses are never protected. New files inherit the ACL of their directory, so keep the data directory private to the user. UDP flows do not share a source port across peers, because Winsock has no `SO_REUSEPORT`. Build the library crates on Windows with `-p`, because `anywhere-android` and the `anywhere-tun` command are Unix-only.
 
 ## Checks
 

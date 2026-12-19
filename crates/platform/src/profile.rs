@@ -1,6 +1,5 @@
 use std::io;
 use std::net::IpAddr;
-use std::os::fd::BorrowedFd;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use anywhere_core::models::ProxyConfiguration;
@@ -9,6 +8,7 @@ use anywhere_core::networking::routing::{RoutingPayload, RoutingVersion};
 use anywhere_core::networking::transport::{BoxFuture, DialResolution, Dialer, Platform};
 use anywhere_core::settings::{NetworkContext, TunnelSettings};
 use anywhere_engine::{Route, TunnelConfig};
+use rustix::fd::BorrowedFd;
 
 pub struct TunnelProfile {
     pub proxy: Option<ProxyConfiguration>,
@@ -222,7 +222,7 @@ impl Platform for Resolvers {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use anywhere_core::networking::dns::TYPE_A;
@@ -253,7 +253,7 @@ mod tests {
         let profile = TunnelProfile::from_json(None, "", "", &[]).unwrap();
         let (dialer, handle) = profile.tunnel_dialer(Deny(calls.clone()));
         let purpose = DialResolution::Proxies;
-        for ip in ["127.0.0.1", "[::1]"] {
+        for ip in ["192.0.2.1", "[2001:db8::1]"] {
             assert!(
                 TcpTransport::connect(&dialer, ip, 443, purpose)
                     .await
@@ -275,7 +275,11 @@ mod tests {
                 .await
                 .is_err()
             );
-            for server in ["udp://[::1]", "dot://[::1]", "https://[::1]/dns-query"] {
+            for server in [
+                "udp://[2001:db8::1]",
+                "dot://[2001:db8::1]",
+                "https://[2001:db8::1]/dns-query",
+            ] {
                 let server: DnsUpstream = server.parse().unwrap();
                 assert!(
                     server

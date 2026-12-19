@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 use anywhere_core::networking::transport::note_backlog;
 use anywhere_engine::{OutboundPacket, Tunnel};
@@ -9,16 +9,9 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{read, write};
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
-pub(super) const BATCH: usize = 32;
-const MAX_PACKET: usize = u16::MAX as usize + 40;
+use super::{BATCH, Format, WriteStats};
 
-#[derive(Clone, Copy, Default)]
-pub(super) enum Format {
-    #[default]
-    Raw,
-    #[cfg(any(target_os = "linux", test))]
-    Vnet,
-}
+const MAX_PACKET: usize = u16::MAX as usize + 40;
 
 impl Format {
     fn prefix(self) -> usize {
@@ -127,15 +120,6 @@ impl Ingress {
         }
         Ok(())
     }
-}
-
-// 每个槽恰有一个写任务。批末发布，采样无需锁住输出队列。
-#[derive(Debug, Default)]
-#[repr(align(64))]
-pub(super) struct WriteStats {
-    pub frames: AtomicU64,
-    pub chunks: AtomicU64,
-    pub bytes: AtomicU64,
 }
 
 pub(super) fn write_batch(

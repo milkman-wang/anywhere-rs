@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anywhere_core::models::Outbound;
 use anywhere_core::networking::routing::{DomainRule, RouteTarget, RoutingEntry, RoutingTier};
-use anywhere_core::settings::{SettingsSnapshot, Snapshot, SnapshotStore, write_atomic};
-use rustix::fs::{FlockOperation, flock};
+use anywhere_core::settings::{
+    SettingsSnapshot, Snapshot, SnapshotStore, owner_only, write_atomic,
+};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use tokio::sync::watch;
 
@@ -428,14 +428,15 @@ pub fn lock_snapshot(path: &Path) -> io::Result<File> {
     }
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(name)?;
-    flock(&file, FlockOperation::LockExclusive)?;
+    let file = owner_only(
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true),
+    )
+    .open(name)?;
+    file.lock()?;
     Ok(file)
 }
 

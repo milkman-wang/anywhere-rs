@@ -2,12 +2,12 @@ use std::future::poll_fn;
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use rustix::fd::AsFd;
 use rustix::io::Errno;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::Interest;
@@ -559,10 +559,10 @@ fn open(dialer: &Dialer, address: SocketAddr) -> io::Result<(TcpStream, bool)> {
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
     let _ = socket.set_tcp_keepalive(&KEEPALIVE);
-    dialer.protect(socket.as_fd())?;
+    dialer.protect(socket.as_fd(), address.ip())?;
     let connected = match socket.connect(&address.into()) {
         Ok(()) => true,
-        Err(error) if Errno::from_io_error(&error) == Some(Errno::INPROGRESS) => false,
+        Err(error) if connect_in_progress(&error) => false,
         Err(error) => return Err(error),
     };
     Ok((TcpStream::from_std(socket.into())?, connected))
@@ -591,6 +591,11 @@ fn record_read_limit(buffer: &mut BytesMut, needed: usize, reserve: usize) -> us
         buffer.reserve(capacity - buffer.len());
     }
     (needed.max(buffer.capacity().saturating_sub(reserve)) - buffer.len()).min(MAX_RECEIVE_LEN)
+}
+
+fn connect_in_progress(error: &io::Error) -> bool {
+    let errno = Errno::from_io_error(error);
+    errno == Some(Errno::INPROGRESS) || (cfg!(windows) && errno == Some(Errno::WOULDBLOCK))
 }
 
 impl ByteTransport for TcpTransport {

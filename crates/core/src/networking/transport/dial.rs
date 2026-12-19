@@ -1,10 +1,10 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustix::fd::BorrowedFd;
 use rustix::io::Errno;
 
 use super::{BoxFuture, CONNECT_TIMEOUT, ConnectionAttempt};
@@ -141,7 +141,11 @@ impl Dialer {
         self.platform.as_ref()
     }
 
-    pub(crate) fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+    pub(crate) fn protect(&self, socket: BorrowedFd<'_>, peer: IpAddr) -> io::Result<()> {
+        // Linux uses this hook for SO_MARK, including local DNS forwarders.
+        if !cfg!(target_os = "linux") && peer.is_loopback() {
+            return Ok(());
+        }
         self.platform.protect(socket)
     }
 

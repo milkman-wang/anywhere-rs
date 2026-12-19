@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
@@ -153,6 +152,12 @@ fn read_snapshot<T: Snapshot>(path: &Path) -> io::Result<T> {
     Ok(snapshot)
 }
 
+pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
@@ -160,11 +165,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(".{}.tmp", Uuid::random()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut file = owner_only(OpenOptions::new().write(true).create_new(true)).open(&temporary)?;
     let result = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())

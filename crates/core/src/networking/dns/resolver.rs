@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rustix::fd::BorrowedFd;
 use tokio::runtime::Handle;
 use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
@@ -293,7 +293,7 @@ impl Platform for DnsResolver {
     }
 
     fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
-        self.dialer.protect(socket)
+        self.dialer.platform().protect(socket)
     }
 
     fn resolve<'a>(

@@ -70,9 +70,9 @@ fn start(
     let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
     peer.set_nonblocking(true).unwrap();
     let format = if prefix == 0 {
-        device::Format::Raw
+        Format::Raw
     } else {
-        device::Format::Vnet
+        Format::Vnet
     };
     (
         TunDevice::start_driver(fd.into(), profile.dialer(SystemPlatform), config, format, 1)

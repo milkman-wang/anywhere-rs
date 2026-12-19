@@ -1,8 +1,8 @@
 #[cfg(target_os = "linux")]
-#[path = "anywhere-tun/linux.rs"]
+#[path = "linux.rs"]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
-#[path = "anywhere-tun/router.rs"]
+#[path = "router.rs"]
 mod router;
 
 use std::env;
@@ -113,7 +113,7 @@ fn read_json(path: Option<&std::path::Path>) -> io::Result<Option<String>> {
         .transpose()
 }
 
-fn main() -> io::Result<()> {
+pub(super) fn main() -> io::Result<()> {
     let Some(files) = Files::parse(env::args_os().skip(1))? else {
         println!("{USAGE}");
         return Ok(());

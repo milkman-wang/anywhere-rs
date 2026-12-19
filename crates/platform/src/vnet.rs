@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 use anywhere_engine::OutboundPacket;
 use rustix::io::writev;
 
-use super::device::BATCH;
+use super::BATCH;
 
 pub(super) const LEN: usize = 10;
 const TCP: usize = 20;

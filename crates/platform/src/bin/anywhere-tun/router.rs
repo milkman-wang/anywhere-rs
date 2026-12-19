@@ -215,8 +215,8 @@ pub(super) fn nameservers(text: &str) -> Vec<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Files;
     use super::*;
-    use crate::Files;
     use anywhere_core::networking::{dns, routing};
     use anywhere_engine::Route;
 
