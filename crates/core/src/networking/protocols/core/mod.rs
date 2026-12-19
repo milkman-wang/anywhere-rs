@@ -3,7 +3,7 @@ mod proxy_client;
 mod proxy_connection;
 mod proxy_request;
 mod retry;
-pub(super) mod socks_address;
+pub mod socks_address;
 mod tunneled_transport;
 
 pub(super) use handshake::{Handshake, handshake_timeout};

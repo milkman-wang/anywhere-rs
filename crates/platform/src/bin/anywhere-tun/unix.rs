@@ -4,28 +4,40 @@ mod linux;
 #[cfg(any(target_os = "linux", test))]
 #[path = "router.rs"]
 mod router;
+#[path = "socks.rs"]
+mod socks;
+#[cfg(target_os = "linux")]
+#[path = "tproxy.rs"]
+mod tproxy;
 
 use std::env;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(not(target_os = "linux"))]
 use anywhere_core::networking::transport::SystemPlatform;
 use anywhere_engine::TunnelConfig;
 use anywhere_platform::{TunDevice, TunnelProfile};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinSet;
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings FILE] [--network FILE] [--routing FILE]
-    Read raw IP packets from a bidirectional TUN descriptor on standard input (no PI).
+    With no listener, provide a bidirectional TUN descriptor on stdin (raw IP, no PI).
+    --stdin-tun                   Include stdin TUN alongside socket listeners
+    --socks [ADDR:]PORT           SOCKS5 CONNECT and UDP ASSOCIATE (default 127.0.0.1)
+    --socks-auth USER:PASS        Require username/password authentication
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
     Configure routes and exclude outbound sockets before starting.
     Linux options:
+      --tproxy [ADDR:]PORT       Transparent TCP/UDP (default [::], dual stack)
       --tun NAME                 Attach an existing persistent interface
       --vnet-hdr                 Use 10-byte virtio headers and TCP offload
       --tun-writers 0..4         Use separate writers (0 shares the reader task)
@@ -41,13 +53,33 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
 struct Files {
     #[cfg(any(target_os = "linux", test))]
     router: router::Options,
+    socks: Option<SocketAddr>,
+    auth: Option<Arc<socks::Credentials>>,
+    stdin_tun: bool,
     proxy: Option<PathBuf>,
     settings: Option<PathBuf>,
     network: Option<PathBuf>,
     routing: Option<PathBuf>,
 }
 
+fn listener(value: &str, default: std::net::IpAddr) -> Option<SocketAddr> {
+    value
+        .parse::<u16>()
+        .map(|port| SocketAddr::new(default, port))
+        .ok()
+        .or_else(|| value.parse().ok())
+        .filter(|addr| addr.port() != 0)
+}
+
 impl Files {
+    fn use_tun(&self) -> bool {
+        #[cfg(any(target_os = "linux", test))]
+        if self.router.tun.is_some() || self.router.tproxy.is_some() {
+            return self.router.tun.is_some() || self.stdin_tun;
+        }
+        self.stdin_tun || self.socks.is_none()
+    }
+
     fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Option<Self>> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
         let mut files = Self::default();
@@ -55,6 +87,28 @@ impl Files {
         while let Some(arg) = args.next() {
             let field = match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
+                Some("--stdin-tun") if !files.stdin_tun => {
+                    files.stdin_tun = true;
+                    continue;
+                }
+                Some("--socks") if files.socks.is_none() => {
+                    files.socks = Some(
+                        args.next()
+                            .and_then(|arg| {
+                                listener(arg.to_str()?, std::net::Ipv4Addr::LOCALHOST.into())
+                            })
+                            .ok_or_else(invalid)?,
+                    );
+                    continue;
+                }
+                Some("--socks-auth") if files.auth.is_none() => {
+                    files.auth = Some(Arc::new(
+                        args.next()
+                            .and_then(|arg| socks::Credentials::parse(arg.to_str()?))
+                            .ok_or_else(invalid)?,
+                    ));
+                    continue;
+                }
                 Some("--direct") if !direct => {
                     direct = true;
                     continue;
@@ -72,7 +126,7 @@ impl Files {
             }
             *field = Some(args.next().ok_or_else(invalid)?.into());
         }
-        if direct == files.proxy.is_some() {
+        if direct == files.proxy.is_some() || (files.auth.is_some() && files.socks.is_none()) {
             return Err(invalid());
         }
         #[cfg(any(target_os = "linux", test))]
@@ -158,27 +212,55 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let platform = SystemPlatform;
     let (mut dialer, mut resolvers) = profile.tunnel_dialer(platform);
+    let device = if files.use_tun() {
+        #[cfg(target_os = "linux")]
+        let device = TunDevice::start_linux(
+            match &files.router.tun {
+                Some(name) => linux::attach(name, files.router.vnet)?,
+                None => io::stdin().as_fd().try_clone_to_owned()?,
+            },
+            dialer.clone(),
+            config,
+            files.router.vnet,
+            files.router.writers.unwrap_or(match _workers {
+                1 => 0,
+                2 if !files.router.vnet => 1,
+                _ => 2,
+            }),
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let device = TunDevice::start_borrowed(io::stdin().as_fd(), dialer.clone(), config)?;
+        device
+    } else {
+        TunDevice::start_sockets(dialer.clone(), config)?
+    };
+    let mut listeners = JoinSet::new();
+    if let Some(address) = files.socks {
+        let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
+            io::Error::new(e.kind(), format!("Cannot bind SOCKS5 on {address}: {e}"))
+        })?;
+        listeners.spawn(socks::serve(listener, device.sockets(), files.auth.clone()));
+    }
     #[cfg(target_os = "linux")]
-    let device = TunDevice::start_linux(
-        match &files.router.tun {
-            Some(name) => linux::attach(name, files.router.vnet)?,
-            None => io::stdin().as_fd().try_clone_to_owned()?,
-        },
-        dialer.clone(),
-        config,
-        files.router.vnet,
-        files.router.writers.unwrap_or(match _workers {
-            1 => 0,
-            2 if !files.router.vnet => 1,
-            _ => 2,
-        }),
-    )?;
-    #[cfg(not(target_os = "linux"))]
-    let device = TunDevice::start_borrowed(io::stdin().as_fd(), dialer.clone(), config)?;
+    if let Some(address) = files.router.tproxy {
+        let (tcp, udp) = tproxy::bind(address).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Cannot bind TPROXY on {address} (requires CAP_NET_ADMIN): {e}"),
+            )
+        })?;
+        listeners.spawn(tproxy::serve(
+            tcp,
+            udp,
+            device.sockets(),
+            files.router.fwmark,
+        ));
+    }
     #[cfg(target_os = "linux")]
     let mut timer = files.router.timer();
     loop {
         tokio::select! {
+            Some(result) = listeners.join_next(), if !listeners.is_empty() => return result?,
             result = device.wait() => return result,
             _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
@@ -239,6 +321,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
             }
         }
     }
+    listeners.shutdown().await;
     device.shutdown().await
 }
 
@@ -247,6 +330,12 @@ async fn snapshot(device: &TunDevice) -> io::Result<serde_json::Value> {
     let snapshot = serde_json::json!({
         "tcpBufferedBytes": device.tcp_buffered_bytes().await?,
         "tcpConnections": stats.tcp_connections,
+        "udpFlows": stats.udp_flows,
+        "uploadedBytes": stats.uploaded_bytes,
+        "downloadedBytes": stats.downloaded_bytes,
+        "splicedBytes": stats.spliced_bytes,
+        "failedFlows": stats.failed_flows,
+        "droppedUdp": stats.dropped_udp,
         "tcpWriters": device.tcp_write_stats().into_iter().map(|(frames, chunks, bytes)| serde_json::json!({
             "frames": frames, "chunks": chunks, "bytes": bytes,
         })).collect::<Vec<_>>(),
@@ -271,3 +360,7 @@ async fn snapshot(device: &TunDevice) -> io::Result<serde_json::Value> {
     };
     Ok(snapshot)
 }
+
+#[cfg(test)]
+#[path = "inbound_tests.rs"]
+mod inbound_tests;

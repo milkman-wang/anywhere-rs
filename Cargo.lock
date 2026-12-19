@@ -145,6 +145,7 @@ dependencies = [
  "nix",
  "rustix",
  "serde_json",
+ "socket2",
  "tokio",
 ]
 
