@@ -75,6 +75,15 @@ pub(crate) struct SendQueue {
 }
 
 impl SendQueue {
+    #[cfg(test)]
+    pub(crate) fn detached() -> Arc<Self> {
+        Arc::new(Self {
+            bytes: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
+            connection: Weak::new(),
+        })
+    }
+
     pub(crate) fn add(&self, bytes: usize) {
         self.bytes.fetch_add(bytes, Ordering::SeqCst);
     }

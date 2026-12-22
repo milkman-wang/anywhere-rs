@@ -399,6 +399,14 @@ impl ControlBlock {
         self.receive_window =
             (u64::from(self.receive_window) + count as u64).min(u64::from(window_max)) as u32;
         self.note_window_refilled();
+        let limit = self.window_limit;
+        if self
+            .congestion
+            .as_mut()
+            .is_some_and(|congestion| congestion.drained(count as u32, limit))
+        {
+            self.grow_receive_window();
+        }
         self.update_announced_window();
         if announced <= window_max / 2
             && self.announced_window > 0
@@ -1437,6 +1445,13 @@ impl ControlBlock {
     }
 
     fn base_timeout(&self) -> i16 {
+        if let Some(congestion) = &self.congestion
+            && !congestion.round_trip().is_zero()
+        {
+            // Two ticks last between 200 and 400 ms, the usual minimum.
+            let ticks = congestion.round_trip().as_millis() * 4 / TickClock::INTERVAL.as_millis();
+            return ticks.min(50) as i16 + 2;
+        }
         (self.smoothed_round_trip >> 3).wrapping_add(self.round_trip_variance)
     }
 
@@ -1470,13 +1485,12 @@ impl ControlBlock {
     }
 
     fn usable_window(&mut self) -> u32 {
-        let mss = self.send_segment_size() as u32;
         let Some(congestion) = &mut self.congestion else {
             return self.send_window;
         };
         congestion.settle();
         self.send_window
-            .min(congestion.allowance(self.acknowledged, mss))
+            .min(congestion.allowance(self.acknowledged))
     }
 
     fn repeat_losses(&mut self) {
@@ -1503,7 +1517,7 @@ impl ControlBlock {
                 segment.repeat(&self.template, &mut fields, length, self.queue.as_ref());
             self.mark_acknowledgment_sent();
             self.effects.push(Effect::Packet(packet));
-            congestion.repeated(end);
+            congestion.repeated(start, end);
             self.acknowledge_now = false;
             self.round_trip_start = None;
             if start == self.acknowledged {
@@ -1864,6 +1878,115 @@ mod tests {
             assert_eq!(offset, original.len());
             assert_eq!(core.send_buffer_used(), 0);
         }
+    }
+
+    /// A receiver behind a link that loses segments. Returns the timeouts and the largest flight.
+    fn transfer(selective: bool, loss: u32, late: u32, total: usize) -> (u32, u32) {
+        const MSS: usize = 1460;
+        let (mut core, mut ack) = established(false, MSS as u16);
+        core.selective_acknowledgment = selective;
+        core.send_window = 1 << 20;
+        core.max_send_window = 1 << 20;
+        core.send_scale = 7;
+        ack.window = 1 << 13;
+        core.control_congestion(SendQueue::detached());
+        let original =
+            bytes::Bytes::from((0..total).map(|i| (i * 7 / 3) as u8).collect::<Vec<_>>());
+        let mut data = original.clone();
+        let base = core.send_next;
+        let mut received = vec![false; total];
+        let mut output = vec![0; total];
+        let (mut next, mut random, mut ticks) = (0, 0x9E37_79B9_u32, 0);
+        let mut highest = 0;
+        let (mut timeouts, mut flight) = (0, 0);
+        while next < total {
+            core.write_offloaded(&mut data, usize::MAX);
+            core.output();
+            flight = flight.max(core.send_next.wrapping_sub(core.acknowledged));
+            let mut effects = mem::take(&mut core.effects);
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            if random % 1000 < late && effects.len() > 1 {
+                effects.rotate_left(1);
+            }
+            let mut sent = false;
+            for effect in effects {
+                let Effect::Packet(packet) = effect else {
+                    continue;
+                };
+                let (header, payload, _) = packet.tcp_offload().unwrap();
+                let start = read_sequence(header).wrapping_sub(base) as usize;
+                let mut recent = None;
+                for (index, chunk) in payload.chunks(MSS).enumerate() {
+                    random ^= random << 13;
+                    random ^= random >> 17;
+                    random ^= random << 5;
+                    if random % 1000 < loss {
+                        continue;
+                    }
+                    let at = start + index * MSS;
+                    output[at..at + chunk.len()].copy_from_slice(chunk);
+                    received[at..at + chunk.len()].fill(true);
+                    recent = Some(at);
+                    highest = highest.max(at + chunk.len());
+                    while next < total && received[next] {
+                        next += 1;
+                    }
+                }
+                let Some(recent) = recent else { continue };
+                sent = true;
+                ack.acknowledgment = base.wrapping_add(next as u32);
+                let mut options = vec![1, 1, 5, 2];
+                for from in [recent, next + 1, next + 40 * MSS] {
+                    let Some(inside) = (from..highest).find(|at| *at >= next && received[*at])
+                    else {
+                        continue;
+                    };
+                    let left = (0..inside)
+                        .rev()
+                        .find(|at| !received[*at])
+                        .map_or(0, |at| at + 1);
+                    let right = (inside..total).find(|at| !received[*at]).unwrap_or(total);
+                    options.extend(base.wrapping_add(left as u32).to_be_bytes());
+                    options.extend(base.wrapping_add(right as u32).to_be_bytes());
+                    options[3] += 8;
+                }
+                if !selective || options.len() == 4 {
+                    options.clear();
+                }
+                core.input(&ack, &options, &[], None);
+            }
+            if !sent {
+                ticks += 1;
+                core.advance(ticks);
+                let before = core.retransmissions;
+                core.slow_tick();
+                timeouts += u32::from(core.retransmissions > before);
+                assert!(ticks < 100_000, "stalled at {next}");
+            }
+        }
+        assert!(output == original);
+        (timeouts, flight)
+    }
+
+    fn read_sequence(header: &[u8]) -> u32 {
+        u32::from_be_bytes(header[24..28].try_into().unwrap())
+    }
+
+    #[test]
+    fn lossy_paths_recover_without_waiting_for_the_timer() {
+        const TOTAL: usize = 1 << 20;
+        let (timeouts, flight) = transfer(true, 0, 0, TOTAL);
+        assert_eq!(timeouts, 0);
+        assert!(flight >= SEND_BUFFER / 2);
+        let (light, _) = transfer(true, 5, 0, TOTAL);
+        assert!(light <= 2, "{light} timeouts");
+        let (reordered, _) = transfer(true, 0, 300, TOTAL);
+        assert_eq!(reordered, 0);
+        let (heavy, _) = transfer(true, 50, 0, TOTAL);
+        let (plain, _) = transfer(false, 5, 0, TOTAL);
+        assert!(heavy < 20 && plain < 20, "{heavy} {plain}");
     }
 
     #[test]

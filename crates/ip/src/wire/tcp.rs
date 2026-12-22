@@ -108,7 +108,7 @@ impl Options<'static> {
     }
 }
 
-pub(crate) fn selective_blocks(mut options: &[u8]) -> impl Iterator<Item = (u32, u32)> {
+pub(crate) fn selective_blocks(mut options: &[u8]) -> impl Iterator<Item = (u32, u32)> + Clone {
     let mut blocks: &[u8] = &[];
     while let Some(&kind) = options.first() {
         if kind == 1 {
@@ -128,7 +128,9 @@ pub(crate) fn selective_blocks(mut options: &[u8]) -> impl Iterator<Item = (u32,
         options = &options[length..];
     }
     blocks
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|block| (read_u32(block, 0), read_u32(block, 4)))
 }
 

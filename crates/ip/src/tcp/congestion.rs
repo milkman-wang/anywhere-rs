@@ -7,6 +7,8 @@ const MAX_WINDOW: u32 = 1 << 30;
 const MAX_RANGES: usize = 128;
 const SETTLED_SAMPLES: u8 = 8;
 const DUPLICATE_SEGMENTS: u32 = 3;
+const MAX_REORDERING: u32 = 300;
+const MIN_DRAIN_TIME: Duration = Duration::from_micros(500);
 const BETA: f32 = 0.7;
 const CUBIC: f32 = 0.4;
 const FRIENDLY_GAIN: f32 = 3.0 * (1.0 - BETA) / (1.0 + BETA);
@@ -28,7 +30,14 @@ pub(crate) struct Congestion {
     resent: u32,
     /// Selective blocks beyond this sequence mean that the repeated front was lost as well.
     resent_edge: u32,
+    /// Segments that may arrive after later ones without being lost.
+    reordering: u32,
+    /// Selective data that marks an earlier gap as lost, in bytes.
+    needed: u32,
+    /// Repeated bytes that the peer has not reported as duplicates, and the window before recovery.
+    undo: Option<(u32, u32, u32)>,
     delivered: u32,
+    drained: Option<(Instant, u32)>,
     sample: Option<(Instant, u32)>,
     round_trip: Duration,
     /// Round trips measured since the send buffer last grew, and the rate it had reached.
@@ -56,7 +65,11 @@ impl Congestion {
             sacked_bytes: 0,
             resent: 0,
             resent_edge: 0,
+            reordering: DUPLICATE_SEGMENTS,
+            needed: 0,
+            undo: None,
             delivered: 0,
+            drained: None,
             sample: None,
             round_trip: Duration::ZERO,
             samples: 0,
@@ -87,8 +100,8 @@ impl Congestion {
     }
 
     /// Sequence space that may be outstanding past the cumulative acknowledgment.
-    pub(crate) fn allowance(&self, acknowledged: u32, mss: u32) -> u32 {
-        self.window + self.sacked_bytes + self.pending_loss(acknowledged, mss)
+    pub(crate) fn allowance(&self, acknowledged: u32) -> u32 {
+        self.window + self.sacked_bytes + self.pending_loss(acknowledged)
     }
 
     pub(crate) fn sent(&mut self, end: u32) {
@@ -101,6 +114,13 @@ impl Congestion {
         let acked = to.wrapping_sub(from);
         let flight = send_next.wrapping_sub(from);
         self.delivered = self.delivered.saturating_add(acked);
+        // The gap closed without a repeat, so the segment was late rather than lost.
+        if self.recovery.is_none() && self.sacked_bytes > 0 {
+            self.reordering = self
+                .reordering
+                .max(self.sacked_bytes / mss + 1)
+                .min(MAX_REORDERING);
+        }
         while let Some(first) = self.sacked.first_mut() {
             if before(to, first.0) {
                 break;
@@ -152,10 +172,22 @@ impl Congestion {
 
     pub(crate) fn select(
         &mut self,
-        blocks: impl Iterator<Item = (u32, u32)>,
+        blocks: impl Iterator<Item = (u32, u32)> + Clone,
         acknowledged: u32,
         send_next: u32,
     ) {
+        let mut blocks = blocks.peekable();
+        // RFC 2883: a duplicate comes first, below the acknowledgment or inside the next block.
+        if let Some(&(left, right)) = blocks.peek() {
+            let mut rest = blocks.clone();
+            rest.next();
+            let inside =
+                |next: (u32, u32)| at_or_before(next.0, left) && at_or_before(right, next.1);
+            if at_or_before(right, acknowledged) || rest.next().is_some_and(inside) {
+                self.repeated_needlessly(right.wrapping_sub(left));
+                blocks.next();
+            }
+        }
         if self.timed_out {
             return;
         }
@@ -170,9 +202,28 @@ impl Congestion {
             .saturating_add(self.sacked_bytes.saturating_sub(known));
     }
 
+    fn repeated_needlessly(&mut self, bytes: u32) {
+        self.reordering = (self.reordering * 2).min(MAX_REORDERING);
+        let Some((repeated, window, threshold)) = &mut self.undo else {
+            return;
+        };
+        *repeated = repeated.saturating_sub(bytes);
+        if *repeated == 0 {
+            self.window = self.window.max(*window);
+            self.threshold = self.threshold.max(*threshold);
+            self.epoch = None;
+            self.recovery = None;
+            self.undo = None;
+        }
+    }
+
     /// Enters recovery once enough data beyond the first gap has arrived.
     pub(crate) fn detect(&mut self, acknowledged: u32, send_next: u32, mss: u32) {
-        let needed = DUPLICATE_SEGMENTS * mss;
+        let flight = send_next.wrapping_sub(acknowledged);
+        self.needed = (self.reordering * mss)
+            .min(flight / 4 * 3)
+            .max(DUPLICATE_SEGMENTS * mss);
+        let needed = self.needed;
         if self.sacked_bytes < needed || self.timed_out {
             return;
         }
@@ -193,6 +244,10 @@ impl Congestion {
     }
 
     pub(crate) fn enter(&mut self, acknowledged: u32, send_next: u32, mss: u32) {
+        self.undo = self
+            .recovery
+            .is_none()
+            .then_some((0, self.window, self.threshold));
         self.reduce(send_next.wrapping_sub(acknowledged), mss);
         self.window = self.threshold;
         self.recovery = Some(send_next);
@@ -206,6 +261,7 @@ impl Congestion {
             self.reduce(send_next.wrapping_sub(acknowledged), mss);
         }
         self.window = mss;
+        self.undo = None;
         self.timed_out = true;
         self.recovery = Some(send_next);
         self.sacked.clear();
@@ -224,12 +280,12 @@ impl Congestion {
             return None;
         }
         let (start, end) = self
-            .losses(acknowledged, mss)
+            .losses(acknowledged)
             .map(|(start, end)| (later(start, self.resent), end))
             .find(|(start, end)| before(*start, *end))?;
         let flight = send_next
             .wrapping_sub(acknowledged)
-            .saturating_sub(self.sacked_bytes + self.pending_loss(acknowledged, mss));
+            .saturating_sub(self.sacked_bytes + self.pending_loss(acknowledged));
         // The front always goes out. Everything else waits for room.
         let mut room = self.window.saturating_sub(flight).min(self.delivered * 2);
         if self.resent == acknowledged {
@@ -239,7 +295,26 @@ impl Congestion {
         (room > 0).then(|| (start, start.wrapping_add(end.wrapping_sub(start).min(room))))
     }
 
-    pub(crate) fn repeated(&mut self, end: u32) {
+    /// Whether the application reads more than half of the window in one round trip.
+    pub(crate) fn drained(&mut self, bytes: u32, window: u32) -> bool {
+        let (start, total) = self.drained.get_or_insert_with(|| (Instant::now(), 0));
+        *total = total.saturating_add(bytes);
+        if start.elapsed() < self.round_trip.max(MIN_DRAIN_TIME) {
+            return false;
+        }
+        let limited = *total > window / 2;
+        self.drained = None;
+        limited
+    }
+
+    pub(crate) fn round_trip(&self) -> Duration {
+        self.round_trip
+    }
+
+    pub(crate) fn repeated(&mut self, start: u32, end: u32) {
+        if let Some((repeated, ..)) = &mut self.undo {
+            *repeated += end.wrapping_sub(start);
+        }
         self.delivered = self
             .delivered
             .saturating_sub(end.wrapping_sub(self.resent) / 2);
@@ -251,23 +326,23 @@ impl Congestion {
         self.delivered = 0;
     }
 
-    fn losses(&self, acknowledged: u32, mss: u32) -> impl Iterator<Item = (u32, u32)> {
+    fn losses(&self, acknowledged: u32) -> impl Iterator<Item = (u32, u32)> {
         let mut above = self.sacked_bytes;
         let mut start = acknowledged;
         self.sacked.iter().map_while(move |&(left, right)| {
             let hole = (start, left);
-            let lost = above >= DUPLICATE_SEGMENTS * mss;
+            let lost = above >= self.needed;
             above -= right.wrapping_sub(left);
             start = right;
             lost.then_some(hole)
         })
     }
 
-    fn pending_loss(&self, acknowledged: u32, mss: u32) -> u32 {
+    fn pending_loss(&self, acknowledged: u32) -> u32 {
         if self.recovery.is_none() || self.timed_out {
             return 0;
         }
-        self.losses(acknowledged, mss)
+        self.losses(acknowledged)
             .map(|(start, end)| {
                 let start = later(start, self.resent);
                 if before(start, end) {
