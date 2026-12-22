@@ -49,8 +49,8 @@ pub(crate) struct Congestion {
 struct Undo {
     window: u32,
     threshold: u32,
-    start: u32,
-    repeated: u32,
+    /// Repeated ranges that the peer has not reported as duplicates.
+    repeated: Vec<(u32, u32)>,
     /// Reports about the repeats have arrived once this sequence is acknowledged.
     expiry: Option<u32>,
 }
@@ -125,16 +125,23 @@ impl Congestion {
         let flight = send_next.wrapping_sub(from);
         self.delivered = self.delivered.saturating_add(acked);
         // The gap closed without a repeat, so the segment was late rather than lost.
-        if self.recovery.is_none()
-            && self
-                .sacked
-                .first()
-                .is_some_and(|range| at_or_before(range.0, to))
-        {
+        let closed = self
+            .sacked
+            .first()
+            .is_some_and(|range| at_or_before(range.0, to));
+        let unrepeated = self.recovery.is_none()
+            || self
+                .undo
+                .as_ref()
+                .is_some_and(|undo| undo.expiry.is_none() && undo.repeated.is_empty());
+        if closed && unrepeated {
             self.reordering = self
                 .reordering
                 .max(self.sacked_bytes / mss + 1)
                 .min(MAX_REORDERING);
+            if self.recovery.is_some() {
+                self.revert();
+            }
         }
         while let Some(first) = self.sacked.first_mut() {
             if before(to, first.0) {
@@ -237,19 +244,31 @@ impl Congestion {
         let Some(undo) = &mut self.undo else {
             return;
         };
-        let span = self.resent.wrapping_sub(undo.start);
-        let start = left.wrapping_sub(undo.start);
-        let end = right.wrapping_sub(undo.start);
-        if start >= end || end > span || undo.repeated == 0 {
+        if undo.repeated.is_empty() {
             return;
         }
-        undo.repeated = undo.repeated.saturating_sub(end - start);
-        if undo.repeated == 0 {
+        undo.repeated = undo
+            .repeated
+            .iter()
+            .flat_map(|&(start, end)| {
+                [
+                    (start, earlier(end, later(start, left))),
+                    (later(start, earlier(end, right)), end),
+                ]
+            })
+            .filter(|(start, end)| before(*start, *end))
+            .collect();
+        if undo.repeated.is_empty() {
+            self.revert();
+        }
+    }
+
+    fn revert(&mut self) {
+        if let Some(undo) = self.undo.take() {
             self.window = self.window.max(undo.window);
             self.threshold = self.threshold.max(undo.threshold);
             self.epoch = None;
             self.recovery = None;
-            self.undo = None;
         }
     }
 
@@ -283,8 +302,7 @@ impl Congestion {
         self.undo = self.recovery.is_none().then_some(Undo {
             window: self.window,
             threshold: self.threshold,
-            start: acknowledged,
-            repeated: 0,
+            repeated: Vec::new(),
             expiry: None,
         });
         self.reduce(send_next.wrapping_sub(acknowledged), mss);
@@ -352,7 +370,10 @@ impl Congestion {
 
     pub(crate) fn repeated(&mut self, start: u32, end: u32) {
         if let Some(undo) = &mut self.undo {
-            undo.repeated += end.wrapping_sub(start);
+            match undo.repeated.last_mut() {
+                Some(last) if last.1 == start => last.1 = end,
+                _ => undo.repeated.push((start, end)),
+            }
         }
         self.delivered = self
             .delivered

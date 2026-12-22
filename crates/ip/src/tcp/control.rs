@@ -475,8 +475,8 @@ impl ControlBlock {
         if self.state == TcpState::Closed {
             return;
         }
-        self.repeat_losses();
-        let window = self.usable_window();
+        let blocked = self.repeat_losses();
+        let window = self.usable_window(blocked);
         if self.unsent.is_empty() {
             if self.acknowledge_now {
                 self.send_empty_acknowledgment();
@@ -1485,9 +1485,8 @@ impl ControlBlock {
         self.split_first_unsent(count)
     }
 
-    fn usable_window(&mut self) -> u32 {
+    fn usable_window(&mut self, blocked: bool) -> u32 {
         let mss = self.send_segment_size() as u32;
-        let blocked = self.queue.as_ref().is_some_and(|queue| queue.is_full());
         let Some(congestion) = &mut self.congestion else {
             return self.send_window;
         };
@@ -1498,15 +1497,20 @@ impl ControlBlock {
             .min(congestion.allowance(self.acknowledged, mss))
     }
 
-    fn repeat_losses(&mut self) {
+    /// Returns whether the device queue stopped it.
+    fn repeat_losses(&mut self) -> bool {
         let mss = self.send_segment_size() as u32;
         let Some(mut congestion) = self.congestion.take() else {
-            return;
+            return false;
         };
         congestion.detect(self.acknowledged, self.send_next, mss);
-        while !self.queue.as_ref().is_some_and(|queue| queue.is_full())
-            && let Some((start, end)) = congestion.next_loss(self.acknowledged, self.send_next, mss)
+        let mut blocked = false;
+        while let Some((start, end)) = congestion.next_loss(self.acknowledged, self.send_next, mss)
         {
+            if self.queue.as_ref().is_some_and(|queue| queue.is_full()) {
+                blocked = true;
+                break;
+            }
             let index = self
                 .unacked
                 .partition_point(|segment| at_or_before(segment.end(), start));
@@ -1531,6 +1535,7 @@ impl ControlBlock {
             }
         }
         self.congestion = Some(congestion);
+        blocked
     }
 
     fn fits_window(&self, segment: &Segment, window: u32) -> bool {

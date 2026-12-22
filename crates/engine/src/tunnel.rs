@@ -117,7 +117,7 @@ impl Tunnel {
 
     pub fn input(&self, packet: &[u8]) {
         if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
-            crate::output::defer_output(|| stack.input(packet));
+            stack.input(packet);
         }
     }
 
@@ -128,7 +128,7 @@ impl Tunnel {
         ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
     ) {
         if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
-            crate::output::defer_output(|| stack.input_owned_batch(data.into(), ranges));
+            stack.input_owned_batch(data.into(), ranges);
         }
     }
 
@@ -139,7 +139,7 @@ impl Tunnel {
 
     pub fn input_batch<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) {
         if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
-            crate::output::defer_output(|| stack.input_batch(packets));
+            stack.input_batch(packets);
         }
     }
 

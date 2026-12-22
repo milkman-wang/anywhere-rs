@@ -17,18 +17,6 @@ pub type DirectWriter = dyn Fn(usize, &mut VecDeque<OutboundPacket>) + Send + Sy
 const DIRECT_BATCH: usize = 32;
 const DIRECT_ROUNDS: usize = 4;
 
-thread_local! {
-    static INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Leaves output caused by device input to the writers so that reading does not wait for writing.
-pub(crate) fn defer_output<T>(body: impl FnOnce() -> T) -> T {
-    INPUT.set(true);
-    let result = body();
-    INPUT.set(false);
-    result
-}
-
 #[derive(Default)]
 struct Direct(RwLock<Option<Arc<DirectWriter>>>);
 
@@ -191,7 +179,6 @@ impl Output {
         let empty = queue.packets.is_empty();
         if empty
             && !queue.busy
-            && !INPUT.get()
             && let Some(writer) = self.direct.get()
         {
             queue.busy = true;
