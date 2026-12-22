@@ -83,7 +83,7 @@ impl Congestion {
 
     /// Whether the last growth of the send buffer raised the rate rather than the queueing delay.
     pub(crate) fn benefits(&self, buffer: u32) -> bool {
-        self.samples >= SETTLED_SAMPLES && self.rate_with(buffer) >= self.rate * 1.25
+        self.samples >= SETTLED_SAMPLES && self.rate_with(buffer) >= self.rate * 1.5
     }
 
     pub(crate) fn grown(&mut self, buffer: u32) {
