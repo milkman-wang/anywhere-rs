@@ -12,6 +12,9 @@ use super::BATCH;
 
 pub(super) const LEN: usize = 10;
 const TCP: usize = 20;
+/// Leaves the same room as Linux TCP. Some drivers lose GSO frames whose length, including the
+/// link header, does not fit 16 bits.
+const MAX_FRAME: usize = u16::MAX as usize - 320;
 const ACK: u8 = 0x10;
 const PSH: u8 = 0x08;
 
@@ -70,7 +73,7 @@ fn write_offloaded<'a>(
     let mut flags = first[ip + 13];
     if flags & !PSH == ACK {
         let seq = u32::from_be_bytes(first[ip + 4..ip + 8].try_into().unwrap());
-        let limit = (u16::MAX as usize - offset).min(64 * usize::from(mss));
+        let limit = (MAX_FRAME - offset).min(64 * usize::from(mss));
         for (next, chunk, size) in rest.take(slices.len() - 2) {
             if size != mss
                 || next.len() != offset
@@ -143,7 +146,7 @@ fn write_frame<'a>(
         for next in packets.take(BATCH - 1) {
             if next.len() <= offset
                 || next.len() > first.len()
-                || length + next.len() - offset > u16::MAX as usize
+                || length + next.len() - offset > MAX_FRAME
                 || !same_headers(first, next, ip)
                 || next[ip + 4..ip + 8] != seq.wrapping_add((length - offset) as u32).to_be_bytes()
             {

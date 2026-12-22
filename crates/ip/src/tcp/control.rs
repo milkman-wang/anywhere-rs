@@ -10,10 +10,10 @@ use super::{
     template::{Fields, PacketTemplate},
     tuning::{
         FAST_TURNOVER_MICROS, FIN_WAIT_2_TIMEOUT, INITIAL_MSS, INITIAL_RTO, LAST_ACK_TIMEOUT,
-        MAX_PACKET_LEN, MAX_RETRANSMISSIONS, MAX_SEND_SCALE, MIN_RECEIVE_CHUNK_SIZE,
-        PERSIST_BACKOFF, RECEIVE_CHUNK_SIZE, RECEIVE_SCALE, RESET_WINDOW, RETRANSMISSION_BACKOFF,
-        SEND_BUFFER, SEND_QUEUE_LIMIT, SYN_RECEIVED_TIMEOUT, TIME_WAIT_TIMEOUT,
-        TURNOVERS_BEFORE_GROWTH, WINDOW,
+        MAX_OFFLOAD_LEN, MAX_PACKET_LEN, MAX_RETRANSMISSIONS, MAX_SEND_SCALE,
+        MIN_RECEIVE_CHUNK_SIZE, PERSIST_BACKOFF, RECEIVE_CHUNK_SIZE, RECEIVE_SCALE, RESET_WINDOW,
+        RETRANSMISSION_BACKOFF, SEND_BUFFER, SEND_QUEUE_LIMIT, SYN_RECEIVED_TIMEOUT,
+        TIME_WAIT_TIMEOUT, TURNOVERS_BEFORE_GROWTH, WINDOW,
     },
 };
 use crate::{
@@ -330,7 +330,7 @@ impl ControlBlock {
             return 0;
         }
         let mss = self.send_segment_size();
-        let max_payload = MAX_PACKET_LEN - self.template.header_len() - tcp::HEADER_LEN;
+        let max_payload = MAX_OFFLOAD_LEN - self.template.header_len() - tcp::HEADER_LEN;
         let block = (max_payload / mss).min(64) * mss;
         let mut remaining = count;
         while remaining > 0 {

@@ -1,4 +1,6 @@
 pub(crate) const MAX_PACKET_LEN: usize = 65535;
+/// Leaves the same room for lower headers as Linux TCP.
+pub(crate) const MAX_OFFLOAD_LEN: usize = MAX_PACKET_LEN - 320;
 pub(crate) const WINDOW: u32 = crate::Config::BASELINE_WINDOW;
 pub(crate) const SEND_BUFFER: u32 = crate::Config::BASELINE_WINDOW;
 pub(crate) const SEND_QUEUE_LIMIT: usize = 256;
