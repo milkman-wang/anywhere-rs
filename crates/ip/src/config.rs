@@ -7,6 +7,8 @@ pub struct Config {
     pub max_window: u32,
     pub max_send_buffer: u32,
     pub buffer_growth_budget: usize,
+    /// Set when TCP peers are across a network rather than in the local kernel.
+    pub congestion_control: bool,
 }
 
 impl Config {
@@ -19,6 +21,7 @@ impl Config {
             max_window: self.max_window.max(Self::BASELINE_WINDOW),
             max_send_buffer: self.max_send_buffer.max(Self::BASELINE_WINDOW),
             buffer_growth_budget: self.buffer_growth_budget,
+            congestion_control: self.congestion_control,
         }
     }
 }
@@ -31,6 +34,7 @@ impl Default for Config {
             max_window: Self::BASELINE_WINDOW,
             max_send_buffer: Self::BASELINE_WINDOW,
             buffer_growth_budget: 0,
+            congestion_control: false,
         }
     }
 }

@@ -1,6 +1,8 @@
 use std::{collections::VecDeque, mem, ops::Range, sync::Arc, time::Instant};
 
 use super::{
+    congestion::Congestion,
+    connection::SendQueue,
     growth::Growth,
     receive::ReceiveBuffer,
     segment::{self, Buffers, Segment},
@@ -132,6 +134,8 @@ pub(crate) struct ControlBlock {
     pub(crate) buffers: Buffers,
     unsent_oversize: usize,
     reserved_segments: usize,
+    congestion: Option<Box<Congestion>>,
+    queue: Option<Arc<SendQueue>>,
 
     retransmission_start: Option<u32>,
     retransmission_timeout: i16,
@@ -214,6 +218,8 @@ impl ControlBlock {
             buffers: Buffers::default(),
             unsent_oversize: 0,
             reserved_segments: 0,
+            congestion: None,
+            queue: None,
 
             retransmission_start: None,
             retransmission_timeout: INITIAL_RTO,
@@ -236,6 +242,11 @@ impl ControlBlock {
         block.parse_options(segment.options);
         block.mss = block.mss.min(block.max_segment_size);
         block
+    }
+
+    pub(crate) fn control_congestion(&mut self, queue: Arc<SendQueue>) {
+        self.congestion = Some(Box::new(Congestion::new(self.send_segment_size())));
+        self.queue = Some(queue);
     }
 
     pub(crate) fn state(&self) -> TcpState {
@@ -456,7 +467,8 @@ impl ControlBlock {
         if self.state == TcpState::Closed {
             return;
         }
-        let window = self.send_window;
+        self.repeat_losses();
+        let window = self.usable_window();
         if self.unsent.is_empty() {
             if self.acknowledge_now {
                 self.send_empty_acknowledgment();
@@ -475,7 +487,9 @@ impl ControlBlock {
             return;
         }
         self.persist_backoff = 0;
-        while self.prepare_front(window) {
+        while !self.queue.as_ref().is_some_and(|queue| queue.is_full())
+            && self.prepare_front(window)
+        {
             let Some(mut segment) = self.unsent.pop_front() else {
                 break;
             };
@@ -527,6 +541,10 @@ impl ControlBlock {
             self.retransmission_timeout = backed_off.min(i32::from(i16::MAX)) as i16;
             self.retransmission_start = Some(ticks);
             self.retransmissions = self.retransmissions.saturating_add(1);
+            let mss = self.send_segment_size() as u32;
+            if let Some(congestion) = &mut self.congestion {
+                congestion.time_out(self.acknowledged, self.send_next, mss);
+            }
             self.output();
         }
         let idle = ticks.wrapping_sub(self.idle_since);
@@ -651,6 +669,17 @@ impl ControlBlock {
             self.parse_options(options);
         }
 
+        if flags.contains(Flags::ACK)
+            && !options.is_empty()
+            && self.selective_acknowledgment
+            && let Some(congestion) = &mut self.congestion
+        {
+            congestion.select(
+                tcp::selective_blocks(options),
+                self.acknowledged,
+                self.send_next,
+            );
+        }
         let acknowledges_everything = |block: &Self| {
             flags.contains(Flags::ACK)
                 && acknowledgment == block.send_next
@@ -897,6 +926,7 @@ impl ControlBlock {
                     == right_edge
                 && self.retransmission_start.is_some()
                 && self.acknowledged == acknowledgment
+                && !(self.selective_acknowledgment && self.congestion.is_some())
             {
                 self.duplicate_acknowledgments = self.duplicate_acknowledgments.saturating_add(1);
                 if self.duplicate_acknowledgments >= 3 {
@@ -908,10 +938,14 @@ impl ControlBlock {
             self.acknowledged.wrapping_add(1),
             self.send_next,
         ) {
-            self.in_fast_recovery = false;
+            let duplicate_recovery = mem::take(&mut self.in_fast_recovery);
             self.retransmissions = 0;
             self.retransmission_timeout = self.base_timeout();
             self.duplicate_acknowledgments = 0;
+            let mss = self.send_segment_size() as u32;
+            if let Some(congestion) = &mut self.congestion {
+                congestion.acknowledge(self.acknowledged, acknowledgment, self.send_next, mss);
+            }
             self.acknowledged = acknowledgment;
             let freed = free_acknowledged(&mut self.unacked, acknowledgment, &mut self.buffers)
                 + free_acknowledged(&mut self.unsent, acknowledgment, &mut self.buffers)
@@ -923,6 +957,12 @@ impl ControlBlock {
             self.retransmission_start = (!self.unacked.is_empty()).then_some(self.ticks);
             self.send_buffer += freed;
             arrival.acknowledged += freed;
+            if !self.selective_acknowledgment
+                && duplicate_recovery
+                && self.congestion.as_ref().is_some_and(|c| c.in_recovery())
+            {
+                self.in_fast_recovery = self.requeue_first_unacked();
+            }
         } else {
             self.send_empty_acknowledgment();
         }
@@ -1327,6 +1367,11 @@ impl ControlBlock {
     }
 
     fn grow_send_buffer(&mut self) -> bool {
+        if let Some(congestion) = &self.congestion
+            && self.send_buffer_limit / 2 > congestion.window()
+        {
+            return false;
+        }
         if self.send_window <= self.send_buffer_limit {
             return false;
         }
@@ -1407,8 +1452,61 @@ impl ControlBlock {
             return false;
         };
         let room = window.saturating_sub(head.sequence.wrapping_sub(self.acknowledged)) as usize;
+        let count = room / mss * mss;
+        // The next acknowledgment opens more of the congestion window. Prefer larger frames.
+        if let Some(congestion) = &self.congestion
+            && window < self.send_window
+            && !self.unacked.is_empty()
+            && count < head.len().min(congestion.window() as usize / 3)
+        {
+            return false;
+        }
         // Avoid waiting for the entire window. Keep the persist timer for sub-MSS windows.
-        self.split_first_unsent(room / mss * mss)
+        self.split_first_unsent(count)
+    }
+
+    fn usable_window(&mut self) -> u32 {
+        let mss = self.send_segment_size() as u32;
+        let Some(congestion) = &mut self.congestion else {
+            return self.send_window;
+        };
+        congestion.settle();
+        self.send_window
+            .min(congestion.allowance(self.acknowledged, mss))
+    }
+
+    fn repeat_losses(&mut self) {
+        let mss = self.send_segment_size() as u32;
+        let Some(mut congestion) = self.congestion.take() else {
+            return;
+        };
+        congestion.detect(self.acknowledged, self.send_next, mss);
+        while let Some((start, end)) = congestion.next_loss(self.acknowledged, self.send_next, mss)
+        {
+            let index = self
+                .unacked
+                .partition_point(|segment| at_or_before(segment.end(), start));
+            let mut fields = self.fields(start, Flags::ACK);
+            let Some(segment) = self.unacked.get_mut(index) else {
+                break;
+            };
+            if before(start, segment.sequence) {
+                break;
+            }
+            fields.flags = segment.flags;
+            let length = end.wrapping_sub(start) as usize;
+            let (packet, end) =
+                segment.repeat(&self.template, &mut fields, length, self.queue.as_ref());
+            self.mark_acknowledgment_sent();
+            self.effects.push(Effect::Packet(packet));
+            congestion.repeated(end);
+            self.acknowledge_now = false;
+            self.round_trip_start = None;
+            if start == self.acknowledged {
+                self.retransmission_start = Some(self.ticks);
+            }
+        }
+        self.congestion = Some(congestion);
     }
 
     fn fits_window(&self, segment: &Segment, window: u32) -> bool {
@@ -1472,7 +1570,10 @@ impl ControlBlock {
             fields.options = self.synchronize_options();
         }
         self.mark_acknowledgment_sent();
-        let packet = segment.packet(&self.template, &fields);
+        if let Some(congestion) = &mut self.congestion {
+            congestion.sent(segment.end());
+        }
+        let packet = segment.packet(&self.template, &fields, self.queue.as_ref());
         self.effects.push(Effect::Packet(packet));
     }
 
@@ -1518,6 +1619,12 @@ impl ControlBlock {
         if !self.in_fast_recovery && self.requeue_first_unacked() {
             self.in_fast_recovery = true;
             self.retransmission_start = Some(self.ticks);
+            let mss = self.send_segment_size() as u32;
+            if let Some(congestion) = &mut self.congestion
+                && !congestion.in_recovery()
+            {
+                congestion.enter(self.acknowledged, self.send_next, mss);
+            }
         }
     }
 
@@ -1562,7 +1669,11 @@ impl ControlBlock {
             self.send_next = next;
         }
         self.mark_acknowledgment_sent();
-        let packet = probe.packet(&self.template, &self.fields(probe.sequence, probe.flags));
+        let packet = probe.packet(
+            &self.template,
+            &self.fields(probe.sequence, probe.flags),
+            None,
+        );
         self.effects.push(Effect::Packet(packet));
     }
 }

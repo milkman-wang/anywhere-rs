@@ -146,6 +146,7 @@ impl Options {
         // The TCP peer is on the LAN. The growth budget excludes baseline windows.
         config.stack.max_send_buffer = 4 * 1024 * 1024;
         config.stack.buffer_growth_budget = 32 * 1024 * 1024;
+        config.stack.congestion_control = true;
         config.udp_buffer_budget = 16 * 1024 * 1024;
         if self.no_dns_intercept {
             config.dns = None;

@@ -1,7 +1,10 @@
 use bytes::{Buf, Bytes};
 use std::sync::Arc;
 
-use super::template::{Fields, PacketTemplate};
+use super::{
+    connection::SendQueue,
+    template::{Fields, PacketTemplate},
+};
 use crate::{
     checksum,
     packet::{OutboundPacket, allocate},
@@ -183,15 +186,13 @@ impl Segment {
         &mut self,
         template: &PacketTemplate,
         fields: &Fields<'_>,
+        queue: Option<&Arc<SendQueue>>,
     ) -> OutboundPacket {
         let (len, payload_sum) = (self.len, self.payload_sum);
         let buffer = match &mut self.buffer {
             Storage::Control => return template.control(fields),
             Storage::Offload(data, mss) => {
-                let mut header = [0; HEADROOM];
-                let header_len = template.header_len() + tcp::HEADER_LEN;
-                template.encode(&mut header[..header_len], fields, len, None);
-                return OutboundPacket::offload(header, header_len, data.clone(), *mss);
+                return offload(template, fields, data.clone(), *mss, queue);
             }
             Storage::Packet(buffer) => buffer,
         };
@@ -204,6 +205,34 @@ impl Segment {
             Some(payload_sum),
         );
         OutboundPacket::from_buffer(Arc::clone(buffer), offset, total)
+    }
+
+    /// Repeats part of an outstanding segment. Returns the end of the range sent.
+    pub(crate) fn repeat(
+        &mut self,
+        template: &PacketTemplate,
+        fields: &mut Fields<'_>,
+        length: usize,
+        queue: Option<&Arc<SendQueue>>,
+    ) -> (OutboundPacket, u32) {
+        let end = self.end();
+        if let Storage::Offload(data, mss) = &self.buffer {
+            let offset = fields.sequence.wrapping_sub(self.sequence) as usize;
+            let stop = data.len().min(offset + length);
+            if stop < data.len() {
+                fields.flags.remove(Flags::PSH);
+                fields.flags.remove(Flags::FIN);
+            }
+            let packet = offload(template, fields, data.slice(offset..stop), *mss, queue);
+            let end = if stop < data.len() {
+                self.sequence.wrapping_add(stop as u32)
+            } else {
+                end
+            };
+            return (packet, end);
+        }
+        fields.sequence = self.sequence;
+        (self.packet(template, fields, queue), end)
     }
 
     fn at(mut self, sequence: u32, flags: Flags) -> Self {
@@ -223,6 +252,19 @@ impl Segment {
             _ => None,
         }
     }
+}
+
+fn offload(
+    template: &PacketTemplate,
+    fields: &Fields<'_>,
+    data: Bytes,
+    mss: u16,
+    queue: Option<&Arc<SendQueue>>,
+) -> OutboundPacket {
+    let mut header = [0; HEADROOM];
+    let header_len = template.header_len() + tcp::HEADER_LEN;
+    template.encode(&mut header[..header_len], fields, data.len(), None);
+    OutboundPacket::offload(header, header_len, data, mss, queue.cloned())
 }
 
 pub(crate) fn buffer(capacity: usize) -> Arc<[u8]> {

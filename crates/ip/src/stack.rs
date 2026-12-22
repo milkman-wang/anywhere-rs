@@ -329,6 +329,10 @@ impl Shared {
         Arc::clone(&self.growth)
     }
 
+    pub(crate) fn controls_congestion(&self) -> bool {
+        self.config.congestion_control
+    }
+
     pub(crate) fn delays_acknowledgment(&self) -> bool {
         self.config.ack_delay.is_some()
     }

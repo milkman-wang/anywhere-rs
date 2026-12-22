@@ -1,4 +1,6 @@
 use bytes::Bytes;
+
+use crate::tcp::SendQueue;
 use std::{
     fmt,
     ops::Deref,
@@ -23,7 +25,16 @@ struct Offload {
     header_len: usize,
     data: Bytes,
     mss: u16,
+    queue: Option<Arc<SendQueue>>,
     contiguous: OnceLock<Vec<u8>>,
+}
+
+impl Drop for Offload {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            queue.remove(self.data.len());
+        }
+    }
 }
 
 impl OutboundPacket {
@@ -62,12 +73,28 @@ impl OutboundPacket {
             .map_or(1, |(_, data, mss)| data.len().div_ceil(mss.into()))
     }
 
-    pub(crate) fn offload(header: [u8; 60], header_len: usize, data: Bytes, mss: u16) -> Self {
+    /// The connection limits how much of this it queues, so the packet needs no further admission.
+    /// Dropping it can send more, so release queue locks first.
+    pub fn is_queue_limited(&self) -> bool {
+        matches!(&self.0, Storage::Tcp(frame) if frame.queue.is_some())
+    }
+
+    pub(crate) fn offload(
+        header: [u8; 60],
+        header_len: usize,
+        data: Bytes,
+        mss: u16,
+        queue: Option<Arc<SendQueue>>,
+    ) -> Self {
+        if let Some(queue) = &queue {
+            queue.add(data.len());
+        }
         Self(Storage::Tcp(Arc::new(Offload {
             header,
             header_len,
             data,
             mss,
+            queue,
             contiguous: OnceLock::new(),
         })))
     }

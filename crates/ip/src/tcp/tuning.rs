@@ -2,6 +2,7 @@ pub(crate) const MAX_PACKET_LEN: usize = 65535;
 pub(crate) const WINDOW: u32 = crate::Config::BASELINE_WINDOW;
 pub(crate) const SEND_BUFFER: u32 = crate::Config::BASELINE_WINDOW;
 pub(crate) const SEND_QUEUE_LIMIT: usize = 256;
+pub(crate) const QUEUE_LIMIT: usize = 256 * 1024;
 pub(crate) const RECEIVE_SCALE: u8 = 7;
 pub(crate) const MAX_SEND_SCALE: u8 = 14;
 pub(crate) const INITIAL_MSS: u16 = 536;

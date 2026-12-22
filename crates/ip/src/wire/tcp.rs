@@ -108,6 +108,30 @@ impl Options<'static> {
     }
 }
 
+pub(crate) fn selective_blocks(mut options: &[u8]) -> impl Iterator<Item = (u32, u32)> {
+    let mut blocks: &[u8] = &[];
+    while let Some(&kind) = options.first() {
+        if kind == 1 {
+            options = &options[1..];
+            continue;
+        }
+        let Some(length) = options.get(1).map(|length| usize::from(*length)) else {
+            break;
+        };
+        if kind == 0 || length < 2 || length > options.len() {
+            break;
+        }
+        if kind == 5 {
+            blocks = &options[2..length];
+            break;
+        }
+        options = &options[length..];
+    }
+    blocks
+        .chunks_exact(8)
+        .map(|block| (read_u32(block, 0), read_u32(block, 4)))
+}
+
 impl Options<'_> {
     pub(crate) fn encoded_len(&self) -> usize {
         let mut length = 0;

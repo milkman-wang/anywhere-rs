@@ -105,11 +105,12 @@ impl Output {
         let writers = self.lanes.len();
         for (index, lane) in self.lanes.iter().enumerate() {
             let mut queue = lane.lock();
-            queue.packets.clear();
+            let stale = std::mem::take(&mut queue.packets);
             queue.used = 0;
             queue.generation = self.generation;
             queue.capacity = capacity / writers + usize::from(index < capacity % writers);
             drop(queue);
+            drop(stale);
             lane.space.notify_waiters();
         }
     }
@@ -118,9 +119,10 @@ impl Output {
         for lane in &self.lanes {
             let mut queue = lane.lock();
             queue.closed = true;
-            queue.packets.clear();
+            let stale = std::mem::take(&mut queue.packets);
             queue.used = 0;
             drop(queue);
+            drop(stale);
             lane.ready.notify_one();
             lane.space.notify_waiters();
         }
@@ -140,7 +142,9 @@ impl Output {
         let mut dropped = 0;
         for packet in packets {
             let count = packet.packet_count();
-            if dropped != 0 || count > queue.capacity - queue.used {
+            if !packet.is_queue_limited()
+                && (dropped != 0 || count > queue.capacity.saturating_sub(queue.used))
+            {
                 dropped += count;
                 continue;
             }
@@ -165,7 +169,7 @@ impl Output {
                 if queue.closed || queue.generation != self.generation {
                     return 0;
                 }
-                let room = queue.capacity - queue.used;
+                let room = queue.capacity.saturating_sub(queue.used);
                 if room > 0 {
                     return room;
                 }
@@ -184,7 +188,7 @@ impl Output {
                 if queue.closed || queue.generation != self.generation {
                     return false;
                 }
-                if packet.packet_count() <= queue.capacity - queue.used {
+                if packet.packet_count() <= queue.capacity.saturating_sub(queue.used) {
                     queue.used += packet.packet_count();
                     let empty = queue.packets.is_empty();
                     queue.packets.push_back(packet);

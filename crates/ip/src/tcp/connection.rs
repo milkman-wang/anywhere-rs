@@ -2,8 +2,8 @@ use std::{
     fmt, mem,
     net::SocketAddr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
 };
@@ -14,7 +14,7 @@ use super::{
     segment::Segment,
     sequence::{before, earliest},
     stream::PendingConnection,
-    tuning::{RECEIVE_SEAL_DELAY, SYN_RECEIVED_TIMEOUT, TIME_WAIT_TIMEOUT},
+    tuning::{QUEUE_LIMIT, RECEIVE_SEAL_DELAY, SYN_RECEIVED_TIMEOUT, TIME_WAIT_TIMEOUT},
 };
 use crate::{
     clock::TickClock, decode::InboundSegment, error::ConnectionError, handler::Verdict,
@@ -67,6 +67,48 @@ struct State {
     draining: bool,
 }
 
+/// Offloaded payload handed to the device queue and not yet written, like TCP small queues.
+pub(crate) struct SendQueue {
+    bytes: AtomicUsize,
+    waiting: AtomicBool,
+    connection: Weak<Connection>,
+}
+
+impl SendQueue {
+    pub(crate) fn add(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    pub(crate) fn remove(&self, bytes: usize) {
+        let left = self.bytes.fetch_sub(bytes, Ordering::SeqCst) - bytes;
+        if left <= QUEUE_LIMIT / 2
+            && self.waiting.load(Ordering::SeqCst)
+            && self.waiting.swap(false, Ordering::SeqCst)
+            && let Some(connection) = self.connection.upgrade()
+        {
+            connection.update(State::flush);
+        }
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        if self.bytes.load(Ordering::SeqCst) < QUEUE_LIMIT {
+            return false;
+        }
+        self.waiting.store(true, Ordering::SeqCst);
+        // The writer may have caught up before it could see the flag.
+        self.bytes.load(Ordering::SeqCst) >= QUEUE_LIMIT
+    }
+}
+
+impl fmt::Debug for SendQueue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("SendQueue")
+            .field(&self.bytes)
+            .finish()
+    }
+}
+
 pub(crate) struct Connection {
     key: ConnectionKey,
     generation: u64,
@@ -94,38 +136,48 @@ impl Connection {
         initial_sequence: u32,
         generation: u64,
     ) -> Arc<Self> {
-        let core = ControlBlock::new(
+        let mut core = ControlBlock::new(
             segment,
             initial_sequence,
             stack.clock().now(),
             stack.delays_acknowledgment(),
             stack.growth(),
         );
-        Arc::new(Self {
-            key: segment.key,
-            generation,
-            stack,
-            state: Mutex::new(State {
-                core,
-                started: false,
-                admission: Admission::Handshake,
-                admission_tick: 0,
-                deferred_acknowledgment: None,
-                delivered: 0,
-                received_fin: false,
-                failure: None,
-                ended: false,
-                send_finished: false,
-                capacity_demand: 0,
-                reader: None,
-                writer: None,
-                acknowledger: None,
-                acknowledgment_queued: false,
-                publications: Vec::new(),
-                draining: false,
-            }),
-            scheduled: AtomicU32::new(0),
-            lingering: AtomicBool::new(false),
+        let controlled = stack.controls_congestion();
+        Arc::new_cyclic(|connection| {
+            if controlled {
+                core.control_congestion(Arc::new(SendQueue {
+                    bytes: AtomicUsize::new(0),
+                    waiting: AtomicBool::new(false),
+                    connection: connection.clone(),
+                }));
+            }
+            Self {
+                key: segment.key,
+                generation,
+                stack,
+                state: Mutex::new(State {
+                    core,
+                    started: false,
+                    admission: Admission::Handshake,
+                    admission_tick: 0,
+                    deferred_acknowledgment: None,
+                    delivered: 0,
+                    received_fin: false,
+                    failure: None,
+                    ended: false,
+                    send_finished: false,
+                    capacity_demand: 0,
+                    reader: None,
+                    writer: None,
+                    acknowledger: None,
+                    acknowledgment_queued: false,
+                    publications: Vec::new(),
+                    draining: false,
+                }),
+                scheduled: AtomicU32::new(0),
+                lingering: AtomicBool::new(false),
+            }
         })
     }
 
