@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::Ordering::Relaxed;
 
 use anywhere_core::networking::transport::note_backlog;
 use anywhere_engine::{OutboundPacket, Tunnel};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{read, write};
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
 use super::{BATCH, Format, WriteStats};
@@ -125,6 +126,31 @@ impl Ingress {
     }
 }
 
+/// Writes what the device accepts now. The lane's writer retries the rest and reports errors.
+#[cfg(target_os = "linux")]
+pub(super) fn write_now(
+    fd: &AsyncFd<OwnedFd>,
+    pending: &mut VecDeque<OutboundPacket>,
+    stats: &WriteStats,
+) {
+    let (mut frames, mut chunks, mut bytes) = (0, 0, 0);
+    while !pending.is_empty() {
+        match fd.try_io(Interest::WRITABLE, |fd| super::vnet::write(fd, pending)) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+            Ok((count, payload)) => {
+                if payload != 0 {
+                    frames += 1;
+                    chunks += count as u64;
+                    bytes += payload as u64;
+                }
+                pending.drain(..count);
+            }
+        }
+    }
+    stats.add(frames, chunks, bytes);
+}
+
 pub(super) fn write_batch(
     mut guard: AsyncFdReadyGuard<'_, OwnedFd>,
     pending: &mut VecDeque<OutboundPacket>,
@@ -159,14 +185,6 @@ pub(super) fn write_batch(
             }
         }
     }
-    if frames != 0 {
-        for (counter, delta) in [
-            (&stats.frames, frames),
-            (&stats.chunks, chunks),
-            (&stats.bytes, bytes),
-        ] {
-            counter.store(counter.load(Relaxed) + delta, Relaxed);
-        }
-    }
+    stats.add(frames, chunks, bytes);
     Ok(())
 }

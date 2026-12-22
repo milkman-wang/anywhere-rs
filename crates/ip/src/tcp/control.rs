@@ -1367,8 +1367,9 @@ impl ControlBlock {
     }
 
     fn grow_send_buffer(&mut self) -> bool {
+        // A buffer beyond what the path needs only adds delay and pushes data out of the CPU cache.
         if let Some(congestion) = &self.congestion
-            && self.send_buffer_limit / 2 > congestion.window()
+            && !(self.unsent.is_empty() && congestion.benefits(self.send_buffer_limit))
         {
             return false;
         }
@@ -1385,6 +1386,9 @@ impl ControlBlock {
             return false;
         }
         self.reserved_growth += cost;
+        if let Some(congestion) = &mut self.congestion {
+            congestion.grown(self.send_buffer_limit);
+        }
         self.send_buffer_limit += delta;
         self.send_buffer += delta;
         true

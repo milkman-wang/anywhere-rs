@@ -43,7 +43,7 @@ impl Tunnel {
 
     pub fn start(dialer: Dialer, config: TunnelConfig) -> io::Result<(Self, PacketReceiver)> {
         let tunnel = Self::build(dialer, config, 1, false, true)?;
-        let receiver = PacketReceiver(tunnel.output.clone(), 0);
+        let receiver = PacketReceiver(tunnel.output.clone(), 0, false);
         Ok((tunnel, receiver))
     }
 
@@ -70,7 +70,7 @@ impl Tunnel {
         }
         let tunnel = Self::build(dialer, config, writers, tcp_offload, true)?;
         let receivers = (0..writers)
-            .map(|index| PacketReceiver(tunnel.output.clone(), index))
+            .map(|index| PacketReceiver(tunnel.output.clone(), index, false))
             .collect();
         Ok((tunnel, receivers))
     }
@@ -128,8 +128,13 @@ impl Tunnel {
         ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
     ) {
         if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
-            stack.input_owned_batch(data.into(), ranges);
+            crate::output::defer_output(|| stack.input_owned_batch(data.into(), ranges));
         }
+    }
+
+    /// Lets connections write to the device themselves while their lane is idle.
+    pub fn set_direct_writer(&self, writer: Arc<crate::DirectWriter>) {
+        self.output.set_direct(writer);
     }
 
     pub fn input_batch<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) {

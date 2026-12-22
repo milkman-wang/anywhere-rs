@@ -5,6 +5,7 @@ use super::sequence::{at_or_before, before};
 const INITIAL_SEGMENTS: u32 = 10;
 const MAX_WINDOW: u32 = 1 << 30;
 const MAX_RANGES: usize = 128;
+const SETTLED_SAMPLES: u8 = 8;
 const DUPLICATE_SEGMENTS: u32 = 3;
 const BETA: f32 = 0.7;
 const CUBIC: f32 = 0.4;
@@ -30,6 +31,9 @@ pub(crate) struct Congestion {
     delivered: u32,
     sample: Option<(Instant, u32)>,
     round_trip: Duration,
+    /// Round trips measured since the send buffer last grew, and the rate it had reached.
+    samples: u8,
+    rate: f32,
 }
 
 #[derive(Debug)]
@@ -55,11 +59,27 @@ impl Congestion {
             delivered: 0,
             sample: None,
             round_trip: Duration::ZERO,
+            samples: 0,
+            rate: 0.0,
         }
     }
 
     pub(crate) fn window(&self) -> u32 {
         self.window
+    }
+
+    /// Whether the last growth of the send buffer raised the rate rather than the queueing delay.
+    pub(crate) fn benefits(&self, buffer: u32) -> bool {
+        self.samples >= SETTLED_SAMPLES && self.rate_with(buffer) >= self.rate * 1.25
+    }
+
+    pub(crate) fn grown(&mut self, buffer: u32) {
+        self.rate = self.rate_with(buffer);
+        self.samples = 0;
+    }
+
+    fn rate_with(&self, buffer: u32) -> f32 {
+        buffer as f32 / self.round_trip.as_secs_f32().max(1e-6)
     }
 
     pub(crate) fn in_recovery(&self) -> bool {
@@ -103,6 +123,7 @@ impl Congestion {
                 (self.round_trip * 7 + sample) / 8
             };
             self.sample = None;
+            self.samples = self.samples.saturating_add(1);
         }
         if let Some(point) = self.recovery {
             if before(to, point) {

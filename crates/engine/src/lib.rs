@@ -15,7 +15,7 @@ mod udp;
 pub use anywhere_ip::{Config as StackConfig, OutboundPacket};
 pub use config::{Decision, DnsService, Flow, Resolver, Route, Router, TunnelConfig, VlessUdpMode};
 pub use journal::{FlowReport, FlowState};
-pub use output::PacketReceiver;
+pub use output::{DirectWriter, PacketReceiver};
 pub use policy::{RESOLVER_ADDRESS, RuleRouter, TunnelDns};
 pub use sniff::Protocol;
 pub use socket::{ConnectReply, Destination, SocketIngress, UdpAssociation};

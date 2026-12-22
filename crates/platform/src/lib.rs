@@ -47,6 +47,24 @@ struct WriteStats {
     pub bytes: AtomicU64,
 }
 
+impl WriteStats {
+    /// A lane has one writer at a time.
+    #[cfg(unix)]
+    fn add(&self, frames: u64, chunks: u64, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if frames == 0 {
+            return;
+        }
+        for (counter, delta) in [
+            (&self.frames, frames),
+            (&self.chunks, chunks),
+            (&self.bytes, bytes),
+        ] {
+            counter.store(counter.load(Relaxed) + delta, Relaxed);
+        }
+    }
+}
+
 const RESTART_INTERVAL: Duration = Duration::from_secs(2);
 const BATCH: usize = 32;
 
@@ -247,6 +265,10 @@ impl TunDevice {
         let counters = writes.clone();
         runtime.spawn(async move {
             let driver = Driver::new(writer, format, outputs, counters);
+            #[cfg(target_os = "linux")]
+            if matches!(format, Format::Vnet) {
+                driver.write_directly(&tunnel);
+            }
             let result = run(
                 &mut reader,
                 driver,
@@ -455,6 +477,18 @@ impl Driver {
             writers,
             writes,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_directly(&self, tunnel: &Tunnel) {
+        let changes = self.changes.subscribe();
+        let writes = self.writes.clone();
+        tunnel.set_direct_writer(Arc::new(move |lane, pending| {
+            let writer = changes.borrow().0.clone();
+            if let Writer::Fd(fd) = &*writer {
+                device::write_now(fd, pending, &writes[lane]);
+            }
+        }));
     }
 
     fn reset(&self) {

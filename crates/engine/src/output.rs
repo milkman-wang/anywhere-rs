@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use anywhere_core::networking::transport::{ConnectionMetrics, TrafficLedger};
 use anywhere_core::utilities::log_buffer::LogBuffer;
@@ -11,8 +11,50 @@ use crate::journal::Journal;
 use crate::stats::Counters;
 use crate::throughput_test::ThroughputTest;
 
+/// Writes packets from the front of the queue for one lane until the device would block.
+pub type DirectWriter = dyn Fn(usize, &mut VecDeque<OutboundPacket>) + Send + Sync;
+
+const DIRECT_BATCH: usize = 32;
+const DIRECT_ROUNDS: usize = 4;
+
+thread_local! {
+    static INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leaves output caused by device input to the writers so that reading does not wait for writing.
+pub(crate) fn defer_output<T>(body: impl FnOnce() -> T) -> T {
+    INPUT.set(true);
+    let result = body();
+    INPUT.set(false);
+    result
+}
+
+#[derive(Default)]
+struct Direct(RwLock<Option<Arc<DirectWriter>>>);
+
+impl std::fmt::Debug for Direct {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Direct")
+    }
+}
+
+impl Direct {
+    fn get(&self) -> Option<Arc<DirectWriter>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, writer: Option<Arc<DirectWriter>>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = writer;
+    }
+}
+
 #[derive(Debug)]
 struct Queue {
+    /// Packets taken from this queue are being written. Later ones must wait.
+    busy: bool,
     generation: u64,
     packets: VecDeque<OutboundPacket>,
     capacity: usize,
@@ -45,6 +87,7 @@ struct Lane {
 pub(crate) struct Channel {
     pub tcp_offload: bool,
     lanes: Vec<Lane>,
+    direct: Direct,
     pub stats: Counters,
     pub journal: Journal,
     pub metrics: ConnectionMetrics,
@@ -62,6 +105,7 @@ impl Output {
                 lanes: (0..writers)
                     .map(|index| Lane {
                         queue: Mutex::new(Queue {
+                            busy: false,
                             generation: 0,
                             packets: VecDeque::new(),
                             used: 0,
@@ -72,6 +116,7 @@ impl Output {
                         space: Notify::new(),
                     })
                     .collect(),
+                direct: Direct::default(),
                 stats: Counters::default(),
                 journal: Journal::default(),
                 metrics: ConnectionMetrics::default(),
@@ -115,7 +160,12 @@ impl Output {
         }
     }
 
+    pub fn set_direct(&self, writer: Arc<DirectWriter>) {
+        self.direct.set(Some(writer));
+    }
+
     pub fn close(&self) {
+        self.direct.set(None);
         for lane in &self.lanes {
             let mut queue = lane.lock();
             queue.closed = true;
@@ -139,6 +189,16 @@ impl Output {
             return;
         }
         let empty = queue.packets.is_empty();
+        if empty
+            && !queue.busy
+            && !INPUT.get()
+            && let Some(writer) = self.direct.get()
+        {
+            queue.busy = true;
+            drop(queue);
+            self.write_direct(shard, &*writer, packets.into_iter().collect());
+            return;
+        }
         let mut dropped = 0;
         for packet in packets {
             let count = packet.packet_count();
@@ -157,6 +217,40 @@ impl Output {
         drop(queue);
         if empty {
             lane.ready.notify_one();
+        }
+    }
+
+    fn write_direct(
+        &self,
+        shard: usize,
+        writer: &DirectWriter,
+        mut pending: VecDeque<OutboundPacket>,
+    ) {
+        let lane = self.lane(shard);
+        for round in 1.. {
+            writer(shard % self.lanes.len(), &mut pending);
+            let mut queue = lane.lock();
+            if pending.is_empty() && !queue.packets.is_empty() && round < DIRECT_ROUNDS {
+                let wake = queue.take(&mut pending, DIRECT_BATCH);
+                drop(queue);
+                if wake {
+                    lane.space.notify_waiters();
+                }
+                continue;
+            }
+            if !queue.closed && queue.generation == self.generation {
+                while let Some(packet) = pending.pop_back() {
+                    queue.used += packet.packet_count();
+                    queue.packets.push_front(packet);
+                }
+            }
+            queue.busy = false;
+            let ready = !queue.packets.is_empty();
+            drop(queue);
+            if ready {
+                lane.ready.notify_one();
+            }
+            return;
         }
     }
 
@@ -206,6 +300,13 @@ impl Output {
 }
 
 impl Queue {
+    /// Returns whether waiting senders have room again.
+    fn take(&mut self, pending: &mut VecDeque<OutboundPacket>, limit: usize) -> bool {
+        let before = self.used;
+        pending.extend(std::iter::from_fn(|| self.pop()).take(limit));
+        before > self.capacity / 2 && self.used <= self.capacity / 2
+    }
+
     fn pop(&mut self) -> Option<OutboundPacket> {
         let packet = self.packets.pop_front()?;
         self.used -= packet.packet_count();
@@ -220,7 +321,7 @@ impl Lane {
 }
 
 #[derive(Debug)]
-pub struct PacketReceiver(pub(crate) Arc<Output>, pub(crate) usize);
+pub struct PacketReceiver(pub(crate) Arc<Output>, pub(crate) usize, pub(crate) bool);
 
 impl PacketReceiver {
     pub async fn recv(&mut self) -> Option<OutboundPacket> {
@@ -251,11 +352,17 @@ impl PacketReceiver {
 
     async fn drain<T>(&mut self, take: impl FnOnce(&mut Queue) -> T) -> Option<T> {
         let lane = &self.0.lanes[self.1];
+        // The caller has written what it took before.
+        if std::mem::take(&mut self.2) {
+            lane.lock().busy = false;
+        }
         loop {
             {
                 let mut queue = lane.lock();
                 let before = queue.used;
-                if before != 0 {
+                if before != 0 && !queue.busy {
+                    queue.busy = true;
+                    self.2 = true;
                     let result = take(&mut queue);
                     let wake = before > queue.capacity / 2 && queue.used <= queue.capacity / 2;
                     drop(queue);
@@ -311,7 +418,7 @@ mod tests {
         }
 
         let out = Output::new(4, 1, true);
-        let mut rx = PacketReceiver(out.clone(), 0);
+        let mut rx = PacketReceiver(out.clone(), 0, false);
         let (tx, accepted) = mpsc::channel();
         let stack = Stack::new(Config::default(), Sink(out.clone(), tx));
         let mut packet = vec![0; 44];
@@ -362,8 +469,8 @@ mod tests {
     #[tokio::test]
     async fn queues_share_capacity_preserve_order_and_reset_together() {
         let out = Output::new(5, 2, false);
-        let mut left = PacketReceiver(out.clone(), 0);
-        let mut right = PacketReceiver(out.clone(), 1);
+        let mut left = PacketReceiver(out.clone(), 0, false);
+        let mut right = PacketReceiver(out.clone(), 1, false);
         out.push_to(3, vec![packet(1), packet(2), packet(3)]);
         assert_eq!(out.stats.dropped_output.load(Relaxed), 1);
         assert_eq!(out.room(2).await, 3);
