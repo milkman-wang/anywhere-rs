@@ -245,7 +245,7 @@ impl ControlBlock {
     }
 
     pub(crate) fn control_congestion(&mut self, queue: Arc<SendQueue>) {
-        self.congestion = Some(Box::new(Congestion::new(self.send_segment_size())));
+        self.congestion = Some(Box::new(Congestion::new(usize::from(self.mss))));
         self.queue = Some(queue);
     }
 
@@ -329,8 +329,8 @@ impl ControlBlock {
         if count == 0 {
             return 0;
         }
-        let mss = self.send_segment_size();
         let max_payload = MAX_OFFLOAD_LEN - self.template.header_len() - tcp::HEADER_LEN;
+        let mss = self.send_segment_size().min(max_payload);
         let block = (max_payload / mss).min(64) * mss;
         let mut remaining = count;
         while remaining > 0 {
@@ -677,17 +677,6 @@ impl ControlBlock {
             self.parse_options(options);
         }
 
-        if flags.contains(Flags::ACK)
-            && !options.is_empty()
-            && self.selective_acknowledgment
-            && let Some(congestion) = &mut self.congestion
-        {
-            congestion.select(
-                tcp::selective_blocks(options),
-                self.acknowledged,
-                self.send_next,
-            );
-        }
         let acknowledges_everything = |block: &Self| {
             flags.contains(Flags::ACK)
                 && acknowledgment == block.send_next
@@ -707,7 +696,7 @@ impl ControlBlock {
                     ) {
                         self.state = TcpState::Established;
                         self.effects.push(Effect::Ready);
-                        self.receive(header, payload, &mut sequence_len, &mut arrival);
+                        self.receive(header, options, payload, &mut sequence_len, &mut arrival);
                         arrival.acknowledged = arrival.acknowledged.saturating_sub(1);
                         if arrival.fin {
                             self.acknowledge_now = true;
@@ -719,14 +708,14 @@ impl ControlBlock {
                 }
             }
             TcpState::Established | TcpState::CloseWait => {
-                self.receive(header, payload, &mut sequence_len, &mut arrival);
+                self.receive(header, options, payload, &mut sequence_len, &mut arrival);
                 if arrival.fin {
                     self.acknowledge_now = true;
                     self.state = TcpState::CloseWait;
                 }
             }
             TcpState::FinWait1 => {
-                self.receive(header, payload, &mut sequence_len, &mut arrival);
+                self.receive(header, options, payload, &mut sequence_len, &mut arrival);
                 if arrival.fin {
                     self.acknowledge_now = true;
                     if acknowledges_everything(self) {
@@ -739,20 +728,20 @@ impl ControlBlock {
                 }
             }
             TcpState::FinWait2 => {
-                self.receive(header, payload, &mut sequence_len, &mut arrival);
+                self.receive(header, options, payload, &mut sequence_len, &mut arrival);
                 if arrival.fin {
                     self.acknowledge_now = true;
                     self.enter_time_wait();
                 }
             }
             TcpState::Closing => {
-                self.receive(header, payload, &mut sequence_len, &mut arrival);
+                self.receive(header, options, payload, &mut sequence_len, &mut arrival);
                 if acknowledges_everything(self) {
                     self.enter_time_wait();
                 }
             }
             TcpState::LastAck => {
-                self.receive(header, payload, &mut sequence_len, &mut arrival);
+                self.receive(header, options, payload, &mut sequence_len, &mut arrival);
                 if acknowledges_everything(self) {
                     arrival.closed = true;
                 }
@@ -818,6 +807,7 @@ impl ControlBlock {
     fn receive(
         &mut self,
         header: &TcpHeader,
+        options: &[u8],
         payload: &[u8],
         sequence_len: &mut u32,
         arrival: &mut Arrival,
@@ -828,7 +818,7 @@ impl ControlBlock {
         let mut data_len = payload.len();
 
         if flags.contains(Flags::ACK) {
-            self.process_acknowledgment(header, *sequence_len, arrival);
+            self.process_acknowledgment(header, *sequence_len, options, arrival);
         }
 
         if *sequence_len == 0 || self.state >= TcpState::CloseWait {
@@ -908,8 +898,10 @@ impl ControlBlock {
         &mut self,
         header: &TcpHeader,
         sequence_len: u32,
+        options: &[u8],
         arrival: &mut Arrival,
     ) {
+        let mut selective = self.selective_acknowledgment && !options.is_empty();
         let sequence = header.sequence;
         let acknowledgment = header.acknowledgment;
         let right_edge = self
@@ -973,6 +965,15 @@ impl ControlBlock {
             }
         } else {
             self.send_empty_acknowledgment();
+            selective = false;
+        }
+        if selective && let Some(congestion) = &mut self.congestion {
+            congestion.select(
+                tcp::selective_blocks(options),
+                acknowledgment,
+                self.acknowledged,
+                self.send_next,
+            );
         }
         if let Some(start) = self.round_trip_start
             && before(self.round_trip_sequence, acknowledgment)
@@ -1485,12 +1486,16 @@ impl ControlBlock {
     }
 
     fn usable_window(&mut self) -> u32 {
+        let mss = self.send_segment_size() as u32;
+        let blocked = self.queue.as_ref().is_some_and(|queue| queue.is_full());
         let Some(congestion) = &mut self.congestion else {
             return self.send_window;
         };
-        congestion.settle();
+        if !blocked {
+            congestion.settle();
+        }
         self.send_window
-            .min(congestion.allowance(self.acknowledged))
+            .min(congestion.allowance(self.acknowledged, mss))
     }
 
     fn repeat_losses(&mut self) {
@@ -1499,7 +1504,8 @@ impl ControlBlock {
             return;
         };
         congestion.detect(self.acknowledged, self.send_next, mss);
-        while let Some((start, end)) = congestion.next_loss(self.acknowledged, self.send_next, mss)
+        while !self.queue.as_ref().is_some_and(|queue| queue.is_full())
+            && let Some((start, end)) = congestion.next_loss(self.acknowledged, self.send_next, mss)
         {
             let index = self
                 .unacked
@@ -1627,7 +1633,13 @@ impl ControlBlock {
             return false;
         }
         while let Some(segment) = self.unacked.pop_back() {
-            self.unsent.push_front(segment);
+            // A fast retransmission may still wait for room in the device queue.
+            match self.unsent.front() {
+                Some(first) if before(first.sequence, segment.sequence) => {
+                    insert_ordered(&mut self.unsent, segment);
+                }
+                _ => self.unsent.push_front(segment),
+            }
         }
         self.round_trip_start = None;
         true
@@ -1987,6 +1999,88 @@ mod tests {
         let (heavy, _) = transfer(true, 50, 0, TOTAL);
         let (plain, _) = transfer(false, 5, 0, TOTAL);
         assert!(heavy < 20 && plain < 20, "{heavy} {plain}");
+    }
+
+    fn controlled(mss: u16, window: u32) -> (ControlBlock, TcpHeader) {
+        let (mut core, mut ack) = established(false, mss);
+        core.selective_acknowledgment = true;
+        core.send_window = window;
+        core.max_send_window = window;
+        core.send_scale = 7;
+        ack.window = (window >> 7) as u16;
+        core.control_congestion(SendQueue::detached());
+        (core, ack)
+    }
+
+    #[test]
+    fn segments_larger_than_an_offload_frame_are_split() {
+        let (mut core, _) = controlled(65495, 1 << 20);
+        core.send_buffer = 1 << 20;
+        core.send_buffer_limit = 1 << 20;
+        let mut data = bytes::Bytes::from(vec![1; 200_000]);
+        assert_eq!(core.write_offloaded(&mut data, 200_000), 200_000);
+        assert!(core.unsent.iter().all(|segment| segment.len() > 0));
+    }
+
+    #[test]
+    fn malformed_selective_blocks_are_ignored() {
+        let (mut core, ack) = controlled(1460, 1 << 20);
+        let mut data = bytes::Bytes::from(vec![1; 14600]);
+        core.write_offloaded(&mut data, 14600);
+        core.output();
+        let base = core.acknowledged;
+        for blocks in [
+            [(1460, 2920), (0x7000_0000, 0x9000_0000)],
+            [(2920, 1460), (0, 1460)],
+            [(1460, 20_000), (u32::MAX - 5, 3000)],
+        ] {
+            let mut options = vec![1, 1, 5, 18];
+            for (left, right) in blocks {
+                options.extend(base.wrapping_add(left).to_be_bytes());
+                options.extend(base.wrapping_add(right).to_be_bytes());
+            }
+            core.input(&ack, &options, &[], None);
+        }
+        assert_eq!(core.send_next.wrapping_sub(core.acknowledged), 14600);
+    }
+
+    #[test]
+    fn a_timeout_keeps_a_waiting_fast_retransmission_first() {
+        let (mut core, mut ack) = controlled(1460, 1 << 20);
+        core.selective_acknowledgment = false;
+        let mut data = bytes::Bytes::from(vec![1; 14600]);
+        core.write_offloaded(&mut data, 14600);
+        core.output();
+        let queue = SendQueue::detached();
+        queue.add(1 << 20);
+        core.queue = Some(queue.clone());
+        for _ in 0..4 {
+            core.input(&ack, &[], &[], None);
+        }
+        assert_eq!(core.unsent.front().unwrap().sequence, core.acknowledged);
+        core.advance(100);
+        core.slow_tick();
+        queue.remove(1 << 20);
+        core.effects.clear();
+        core.output();
+        assert!(!core.effects.is_empty());
+        assert_eq!(core.unacked.front().unwrap().sequence, core.acknowledged);
+        ack.acknowledgment = core.send_next;
+        core.input(&ack, &[], &[], None);
+        assert_eq!(core.send_buffer_used(), 0);
+    }
+
+    #[test]
+    fn a_small_first_window_does_not_block_later_data() {
+        let (mut core, _) = established(false, 1460);
+        core.max_send_window = 128;
+        core.control_congestion(SendQueue::detached());
+        core.max_send_window = 65535;
+        core.send_window = 65535;
+        let mut data = bytes::Bytes::from(vec![1; 1460]);
+        core.write_offloaded(&mut data, 1460);
+        core.output();
+        assert!(core.unsent.is_empty());
     }
 
     #[test]

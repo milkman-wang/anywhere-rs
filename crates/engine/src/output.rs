@@ -230,7 +230,8 @@ impl Output {
         for round in 1.. {
             writer(shard % self.lanes.len(), &mut pending);
             let mut queue = lane.lock();
-            if pending.is_empty() && !queue.packets.is_empty() && round < DIRECT_ROUNDS {
+            let current = !queue.closed && queue.generation == self.generation;
+            if current && pending.is_empty() && !queue.packets.is_empty() && round < DIRECT_ROUNDS {
                 let wake = queue.take(&mut pending, DIRECT_BATCH);
                 drop(queue);
                 if wake {
@@ -238,7 +239,7 @@ impl Output {
                 }
                 continue;
             }
-            if !queue.closed && queue.generation == self.generation {
+            if current {
                 while let Some(packet) = pending.pop_back() {
                     queue.used += packet.packet_count();
                     queue.packets.push_front(packet);

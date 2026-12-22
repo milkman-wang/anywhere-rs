@@ -117,7 +117,7 @@ impl Tunnel {
 
     pub fn input(&self, packet: &[u8]) {
         if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
-            stack.input(packet);
+            crate::output::defer_output(|| stack.input(packet));
         }
     }
 
@@ -139,7 +139,7 @@ impl Tunnel {
 
     pub fn input_batch<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) {
         if let Some(stack) = self.run.as_ref().and_then(|run| run.stack.as_ref()) {
-            stack.input_batch(packets);
+            crate::output::defer_output(|| stack.input_batch(packets));
         }
     }
 

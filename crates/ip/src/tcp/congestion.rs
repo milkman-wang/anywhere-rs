@@ -34,8 +34,7 @@ pub(crate) struct Congestion {
     reordering: u32,
     /// Selective data that marks an earlier gap as lost, in bytes.
     needed: u32,
-    /// Repeated bytes that the peer has not reported as duplicates, and the window before recovery.
-    undo: Option<(u32, u32, u32)>,
+    undo: Option<Undo>,
     delivered: u32,
     drained: Option<(Instant, u32)>,
     sample: Option<(Instant, u32)>,
@@ -43,6 +42,17 @@ pub(crate) struct Congestion {
     /// Round trips measured since the send buffer last grew, and the rate it had reached.
     samples: u8,
     rate: f32,
+}
+
+/// The window before recovery, restored if every repeated byte turns out to be a duplicate.
+#[derive(Debug)]
+struct Undo {
+    window: u32,
+    threshold: u32,
+    start: u32,
+    repeated: u32,
+    /// Reports about the repeats have arrived once this sequence is acknowledged.
+    expiry: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -100,8 +110,8 @@ impl Congestion {
     }
 
     /// Sequence space that may be outstanding past the cumulative acknowledgment.
-    pub(crate) fn allowance(&self, acknowledged: u32) -> u32 {
-        self.window + self.sacked_bytes + self.pending_loss(acknowledged)
+    pub(crate) fn allowance(&self, acknowledged: u32, mss: u32) -> u32 {
+        self.window.max(mss) + self.sacked_bytes + self.pending_loss(acknowledged)
     }
 
     pub(crate) fn sent(&mut self, end: u32) {
@@ -115,7 +125,12 @@ impl Congestion {
         let flight = send_next.wrapping_sub(from);
         self.delivered = self.delivered.saturating_add(acked);
         // The gap closed without a repeat, so the segment was late rather than lost.
-        if self.recovery.is_none() && self.sacked_bytes > 0 {
+        if self.recovery.is_none()
+            && self
+                .sacked
+                .first()
+                .is_some_and(|range| at_or_before(range.0, to))
+        {
             self.reordering = self
                 .reordering
                 .max(self.sacked_bytes / mss + 1)
@@ -145,6 +160,14 @@ impl Congestion {
             self.sample = None;
             self.samples = self.samples.saturating_add(1);
         }
+        if self
+            .undo
+            .as_ref()
+            .and_then(|undo| undo.expiry)
+            .is_some_and(|expiry| before(expiry, to))
+        {
+            self.undo = None;
+        }
         if let Some(point) = self.recovery {
             if before(to, point) {
                 self.resent_edge = send_next;
@@ -154,6 +177,9 @@ impl Congestion {
                 return;
             }
             self.recovery = None;
+            if let Some(undo) = &mut self.undo {
+                undo.expiry = Some(send_next);
+            }
             if !self.timed_out {
                 self.window = self.threshold;
             }
@@ -173,6 +199,7 @@ impl Congestion {
     pub(crate) fn select(
         &mut self,
         blocks: impl Iterator<Item = (u32, u32)> + Clone,
+        reported: u32,
         acknowledged: u32,
         send_next: u32,
     ) {
@@ -183,8 +210,8 @@ impl Congestion {
             rest.next();
             let inside =
                 |next: (u32, u32)| at_or_before(next.0, left) && at_or_before(right, next.1);
-            if at_or_before(right, acknowledged) || rest.next().is_some_and(inside) {
-                self.repeated_needlessly(right.wrapping_sub(left));
+            if at_or_before(right, reported) || rest.next().is_some_and(inside) {
+                self.repeated_needlessly(left, right);
                 blocks.next();
             }
         }
@@ -192,8 +219,11 @@ impl Congestion {
             return;
         }
         let known = self.sacked_bytes;
+        let flight = send_next.wrapping_sub(acknowledged);
         for (left, right) in blocks {
-            if before(acknowledged, left) && before(left, right) && at_or_before(right, send_next) {
+            let start = left.wrapping_sub(acknowledged);
+            let end = right.wrapping_sub(acknowledged);
+            if 0 < start && start < end && end <= flight {
                 self.insert(left, right);
             }
         }
@@ -202,15 +232,21 @@ impl Congestion {
             .saturating_add(self.sacked_bytes.saturating_sub(known));
     }
 
-    fn repeated_needlessly(&mut self, bytes: u32) {
+    fn repeated_needlessly(&mut self, left: u32, right: u32) {
         self.reordering = (self.reordering * 2).min(MAX_REORDERING);
-        let Some((repeated, window, threshold)) = &mut self.undo else {
+        let Some(undo) = &mut self.undo else {
             return;
         };
-        *repeated = repeated.saturating_sub(bytes);
-        if *repeated == 0 {
-            self.window = self.window.max(*window);
-            self.threshold = self.threshold.max(*threshold);
+        let span = self.resent.wrapping_sub(undo.start);
+        let start = left.wrapping_sub(undo.start);
+        let end = right.wrapping_sub(undo.start);
+        if start >= end || end > span || undo.repeated == 0 {
+            return;
+        }
+        undo.repeated = undo.repeated.saturating_sub(end - start);
+        if undo.repeated == 0 {
+            self.window = self.window.max(undo.window);
+            self.threshold = self.threshold.max(undo.threshold);
             self.epoch = None;
             self.recovery = None;
             self.undo = None;
@@ -244,10 +280,13 @@ impl Congestion {
     }
 
     pub(crate) fn enter(&mut self, acknowledged: u32, send_next: u32, mss: u32) {
-        self.undo = self
-            .recovery
-            .is_none()
-            .then_some((0, self.window, self.threshold));
+        self.undo = self.recovery.is_none().then_some(Undo {
+            window: self.window,
+            threshold: self.threshold,
+            start: acknowledged,
+            repeated: 0,
+            expiry: None,
+        });
         self.reduce(send_next.wrapping_sub(acknowledged), mss);
         self.window = self.threshold;
         self.recovery = Some(send_next);
@@ -312,8 +351,8 @@ impl Congestion {
     }
 
     pub(crate) fn repeated(&mut self, start: u32, end: u32) {
-        if let Some((repeated, ..)) = &mut self.undo {
-            *repeated += end.wrapping_sub(start);
+        if let Some(undo) = &mut self.undo {
+            undo.repeated += end.wrapping_sub(start);
         }
         self.delivered = self
             .delivered
