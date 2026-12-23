@@ -17,6 +17,7 @@ use crate::{
     },
     path::Path,
     recovery::{AckTracker, SentFrame},
+    settings::Settings,
     time::{self, Instant, Nanos},
 };
 
@@ -63,6 +64,7 @@ impl Connection {
             self.statistics.packets_discarded += 1;
             return;
         }
+        let was_blocked = self.is_amplification_blocked();
         self.statistics.bytes_received += datagram.len() as u64;
         let arrival = Arrival {
             datagram_length: datagram.len(),
@@ -77,6 +79,8 @@ impl Connection {
         };
         if let Err(error) = result {
             self.close_locally(error, now);
+        } else if was_blocked && self.is_active() {
+            self.set_loss_detection_timer(now);
         }
     }
 
@@ -179,6 +183,9 @@ impl Connection {
             return Ok(PacketOutcome::Discarded);
         };
         match header.packet_type {
+            PacketType::VersionNegotiation | PacketType::Retry if self.is_server => {
+                return Ok(PacketOutcome::Discarded);
+            }
             PacketType::VersionNegotiation => {
                 let is_expected = !self.has_processed_initial_packet
                     && header.destination_id == self.original_source_id
@@ -216,7 +223,12 @@ impl Connection {
                 if self.spaces.initial.is_none() {
                     return Ok(PacketOutcome::Consumed(packet_length));
                 }
-                if !header.token_range.is_empty() {
+                let is_unexpected = if self.is_server {
+                    arrival.datagram_length < Settings::MIN_UDP_PAYLOAD_SIZE
+                } else {
+                    !header.token_range.is_empty()
+                };
+                if is_unexpected {
                     return Ok(PacketOutcome::Discarded);
                 }
                 EncryptionLevel::Initial
@@ -262,8 +274,19 @@ impl Connection {
         if unprotected.first_byte & LONG_RESERVED_BITS != 0 {
             return Err(protocol_violation("reserved bits set"));
         }
-        if !self.is_local_id(&header.destination_id) {
+        let is_local_id = self.is_local_id(&header.destination_id);
+        let is_first_id = self.is_server
+            && level == EncryptionLevel::Initial
+            && header.destination_id == self.original_destination_id;
+        if !is_local_id && !is_first_id {
             return Ok(PacketOutcome::Discarded);
+        }
+        if self.is_server {
+            // Only the holder of this address could have learned a random ID of ours.
+            self.is_peer_address_verified |= is_local_id;
+            if level == EncryptionLevel::Handshake {
+                self.discard_space(EncryptionLevel::Initial, now);
+            }
         }
         if plaintext.is_empty() {
             if header.packet_type == PacketType::Initial {
@@ -645,7 +668,15 @@ impl Connection {
             self.restart_idle_timer_on_read(now);
             return Ok(stopped_or_consumed(self.state));
         }
-        let is_ack_eliciting = self.process_frames(&plaintext, &header, arrival, now)?;
+        let (is_ack_eliciting, is_probing) =
+            self.process_frames(&plaintext, &header, arrival, now)?;
+        if self.is_server
+            && !is_probing
+            && arrival.path != self.active.path
+            && largest_received.is_none_or(|largest| largest < number)
+        {
+            self.follow_peer(arrival.path);
+        }
         if uses_next_keys {
             self.rotate_keys(number, false);
         } else if self.key_update.read_first_packet_number > number {
@@ -671,15 +702,30 @@ impl Connection {
         header: &PacketHeader,
         arrival: &Arrival,
         now: Nanos,
-    ) -> Result<bool, TransportError> {
+    ) -> Result<(bool, bool), TransportError> {
         let level = EncryptionLevel::Application;
         let mut is_ack_eliciting = false;
+        let mut is_probing = true;
         let mut has_new_connection_id = false;
         let mut reader = Reader::new(plaintext);
         while !reader.is_empty() {
             let frame = read_frame(&mut reader)?;
             is_ack_eliciting |= frame.is_ack_eliciting();
+            is_probing &= matches!(
+                frame,
+                Frame::Padding
+                    | Frame::PathChallenge(_)
+                    | Frame::PathResponse(_)
+                    | Frame::NewConnectionId { .. }
+            );
             match frame {
+                Frame::NewToken | Frame::HandshakeDone if self.is_server => {
+                    return Err(TransportError::in_frame(
+                        TransportErrorCode::PROTOCOL_VIOLATION,
+                        frame.frame_type(),
+                        "server frame from a client",
+                    ));
+                }
                 Frame::Padding | Frame::Ping | Frame::NewToken => {}
                 Frame::Ack(ack) => {
                     self.is_server_address_verified = true;
@@ -765,7 +811,7 @@ impl Connection {
         if has_new_connection_id {
             self.post_process_new_connection_ids(now)?;
         }
-        Ok(is_ack_eliciting)
+        Ok((is_ack_eliciting, is_probing))
     }
 
     fn scaled_ack_delay(&self, raw: u64) -> Nanos {
@@ -778,7 +824,8 @@ impl Connection {
     }
 
     fn handle_path_challenge(&mut self, data: u64, path: Path) {
-        let is_probed_path = self.active.path == path
+        let is_probed_path = self.is_server
+            || self.active.path == path
             || self
                 .path_validation
                 .as_ref()
@@ -788,6 +835,21 @@ impl Connection {
             self.pending_path_responses
                 .truncate(MAX_PENDING_PATH_RESPONSES);
         }
+    }
+
+    /// Hysteria clients change ports often and with the same connection ID. Like the
+    /// official server, answer the new address at once and keep the congestion state.
+    fn follow_peer(&mut self, path: Path) {
+        let has_moved = self.active.path.remote.ip() != path.remote.ip();
+        self.active.path = path;
+        if has_moved {
+            // The new network may carry only smaller packets.
+            self.active.max_udp_payload_size = Settings::MIN_UDP_PAYLOAD_SIZE;
+            self.congestion.max_send_udp_payload_size = self.path_max_send_udp_payload_size();
+            self.path_mtu_discovery = None;
+            self.start_pmtud();
+        }
+        self.emit(Event::PeerMoved(path));
     }
 
     fn arena_chunk_capacity(&self) -> usize {

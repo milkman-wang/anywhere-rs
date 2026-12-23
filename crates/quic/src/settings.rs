@@ -14,7 +14,11 @@ pub struct Settings {
     pub pmtud_enabled: bool,
     pub keep_alive_timeout: Option<Duration>,
     pub max_stream_send_buffer_size: usize,
+    /// Shared by the streams that have data to send, each of which can always buffer 16 KiB.
+    pub max_connection_send_buffer_size: usize,
     pub max_pending_datagrams: usize,
+    /// The limit for a peer that sends no `max_datagram_frame_size`.
+    pub assumed_max_datagram_frame_size: u64,
     pub local_connection_id_length: usize,
 }
 
@@ -51,7 +55,9 @@ impl Default for Settings {
             pmtud_enabled: true,
             keep_alive_timeout: None,
             max_stream_send_buffer_size: 4 * 1024 * 1024,
+            max_connection_send_buffer_size: usize::MAX,
             max_pending_datagrams: Self::DEFAULT_MAX_PENDING_DATAGRAMS,
+            assumed_max_datagram_frame_size: 0,
             local_connection_id_length: 8,
         }
     }

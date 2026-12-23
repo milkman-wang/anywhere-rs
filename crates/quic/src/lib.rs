@@ -21,8 +21,8 @@ pub use connection::{
 };
 pub use crypto::{CipherSuite, EncryptionLevel};
 pub use error::{CloseReason, Error, TlsAlert, TlsError, TransportErrorCode};
-pub use id::{ConnectionId, StatelessResetToken};
-pub use packet::{CryptoFragment, InitialPeek, PeekError};
+pub use id::{ConnectionId, StatelessResetKey, StatelessResetToken};
+pub use packet::{CryptoFragment, InitialPeek, Invariants, PeekError};
 pub use path::Path;
 pub use settings::Settings;
 pub use stream::StreamId;

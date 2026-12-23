@@ -62,6 +62,10 @@ impl Writer<'_> {
         self.put_frame_type(FrameType::PING).is_some()
     }
 
+    pub(crate) fn write_handshake_done(&mut self) -> bool {
+        self.put_frame_type(FrameType::HANDSHAKE_DONE).is_some()
+    }
+
     pub(crate) fn write_ack(&mut self, ack: &AckFrame) -> bool {
         self.atomically(|writer| {
             writer.put_frame_type(FrameType::ACK)?;

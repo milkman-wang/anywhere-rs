@@ -99,6 +99,9 @@ fn starts_with_initial_packet(datagram: &[u8]) -> bool {
 impl Connection {
     pub fn write(&mut self, buffer: &mut [u8], now: Instant) -> Option<Transmit> {
         let now = self.update_timestamp(now);
+        if self.is_amplification_blocked() {
+            return None;
+        }
         match self.state {
             ConnectionState::Closed | ConnectionState::Draining => return None,
             ConnectionState::Closing => return self.write_close_packet_if_needed(buffer, now),
@@ -137,7 +140,10 @@ impl Connection {
         buffer: &mut [u8],
         now: Nanos,
     ) -> Result<Option<Transmit>, TransportError> {
-        let max_length = buffer.len().min(self.path_max_send_udp_payload_size());
+        let max_length = buffer
+            .len()
+            .min(self.path_max_send_udp_payload_size())
+            .min(self.unverified_send_allowance());
         if max_length == 0 {
             return Ok(None);
         }
@@ -149,7 +155,7 @@ impl Connection {
                 let count = self.write_handshake_ack_packet(&mut buffer[..max_length], now);
                 return Ok(self.transmit(count));
             }
-            let count = self.write_client_handshake(&mut buffer[..max_length], now)?;
+            let count = self.write_handshake(&mut buffer[..max_length], now)?;
             if self.state != ConnectionState::Established {
                 return Ok(self.transmit(count));
             }
@@ -231,13 +237,13 @@ impl Connection {
         Ok(self.transmit(written + count))
     }
 
-    fn write_client_handshake(
+    fn write_handshake(
         &mut self,
         destination: &mut [u8],
         now: Nanos,
     ) -> Result<usize, TransportError> {
         let max_length = destination.len();
-        if self.handshake_phase == HandshakePhase::Initial {
+        if self.handshake_phase == HandshakePhase::Initial && !self.is_server {
             self.start_handshake_if_needed()?;
             let count = self.write_handshake_packet(
                 PacketType::Initial,
@@ -276,7 +282,7 @@ impl Connection {
         let mut written = 0;
         let mut requires_padding = false;
         let supersedes_initial = match (&self.spaces.handshake, &self.spaces.initial) {
-            (Some(handshake), Some(initial)) => {
+            (Some(handshake), Some(initial)) if !self.is_server => {
                 handshake.write_keys.is_some()
                     && !initial.ack_tracker.requires_ack(0, now)
                     && (handshake.ack_tracker.requires_ack(0, now)
@@ -305,7 +311,7 @@ impl Connection {
             requires_padding,
             now,
         );
-        if count > 0 {
+        if count > 0 && !self.is_server {
             self.discard_space(EncryptionLevel::Initial, now);
         }
         written + count
@@ -503,7 +509,7 @@ impl Connection {
         builder: &mut PacketBuilder<'_>,
         flags: &mut PacketFlags,
     ) {
-        if level == EncryptionLevel::Initial {
+        if level == EncryptionLevel::Initial && !self.is_server {
             return self.write_crumbled_crypto_frames(builder, flags);
         }
         let Some(space) = self.spaces.get_mut(level) else {
@@ -1067,7 +1073,8 @@ impl Connection {
                 .path_validation
                 .as_ref()
                 .filter(|validation| validation.path == path)
-                .map(|validation| validation.connection_id.id);
+                .map(|validation| validation.connection_id.id)
+                .or_else(|| self.is_server.then_some(self.active.connection_id.id));
             let Some(destination_id) = destination_id else {
                 self.pending_path_responses.pop_front();
                 continue;

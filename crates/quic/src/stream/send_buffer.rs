@@ -2,6 +2,8 @@ use std::{borrow::Cow, collections::VecDeque, ops::Range};
 
 use crate::range_set::RangeSet;
 
+const MAX_IDLE_CAPACITY: usize = 64 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Segment {
     pub(crate) offset: u64,
@@ -175,6 +177,12 @@ impl SendBuffer {
         self.storage.drain(..(prefix - self.base_offset) as usize);
         self.base_offset = prefix;
         self.acknowledged.remove_below(prefix);
+        // An idle stream must not keep the memory of its busiest moment.
+        let capacity = self.storage.capacity();
+        if capacity > MAX_IDLE_CAPACITY && self.storage.len() < capacity / 4 {
+            self.storage
+                .shrink_to((2 * self.storage.len()).max(MAX_IDLE_CAPACITY));
+        }
     }
 
     pub(crate) fn mark_lost(&mut self, offset: u64, length: usize, fin: bool) {
@@ -243,6 +251,9 @@ mod tests {
             assert!(send.storage.capacity() <= limit);
         }
         assert!(send.base_offset > 4 * limit as u64);
+        let end = send.end_offset();
+        send.mark_acknowledged(0, end as usize - 1, false);
+        assert!(send.storage.capacity() <= MAX_IDLE_CAPACITY);
         send.discard_all();
         assert_eq!(send.storage.capacity(), 0);
     }

@@ -5,6 +5,7 @@ mod diagnostics;
 pub use diagnostics::connection_snapshots;
 mod driver;
 mod path;
+pub(crate) mod server;
 mod stream;
 mod tls;
 pub(crate) mod varint;
@@ -28,6 +29,7 @@ use crate::networking::transport::{DatagramTransport, Dialer};
 use crate::{AnywhereError, Error, QuicError, Result};
 
 pub use self::config::{QuicConfig, QuicCongestionControl, QuicTuning};
+pub use self::server::QuicServerTls;
 pub use self::stream::QuicStream;
 pub use anywhere_quic::{Settings, Statistics, TransportParameters};
 
@@ -210,7 +212,7 @@ impl QuicConnection {
         tokio::spawn(
             shared
                 .clone()
-                .run(carrier, dialer.clone(), config.server_name),
+                .run(carrier, Some((dialer.clone(), config.server_name))),
         );
         shared
             .wait(&shared.status, |session| {
@@ -287,6 +289,10 @@ impl QuicConnection {
         })
     }
 
+    pub(crate) fn remote_addr(&self) -> Result<SocketAddr> {
+        self.shared().with(|s| Ok(s.engine.path().remote))
+    }
+
     pub fn available_bidi_streams(&self) -> u64 {
         self.shared()
             .with(|s| Ok(s.engine.available_bidirectional_streams()))
@@ -310,7 +316,7 @@ impl QuicConnection {
                     Err(EngineError::StreamIdBlocked) => return Ok(None),
                     Err(error) => return Err(stream_error(error)),
                 };
-                let state = StreamState::new(id);
+                let state = StreamState::new(id, session.engine.is_server());
                 let stream = QuicStream::new(self.clone(), id, &state);
                 session.streams.insert(id, state);
                 Ok(Some(stream))
@@ -353,6 +359,10 @@ impl QuicConnection {
     }
 
     pub async fn send_datagrams(&self, data: Vec<Bytes>) -> Result<()> {
+        self.queue_datagrams(data)
+    }
+
+    pub(crate) fn queue_datagrams(&self, data: Vec<Bytes>) -> Result<()> {
         let shared = self.shared();
         shared.with(|session| {
             session

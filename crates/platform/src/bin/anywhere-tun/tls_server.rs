@@ -11,9 +11,10 @@ use anywhere_core::networking::protocols::anytls::{AnyTlsEvent, AnyTlsServerSess
 use anywhere_core::networking::protocols::core::socks_address::{
     self, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6,
 };
+use anywhere_core::networking::protocols::quic::QuicServerTls;
 use anywhere_core::networking::protocols::server::{
-    ServerConfiguration, ServerRequest, ServerUsers, StreamReader, StreamWriter, TlsStreamReader,
-    TlsStreamWriter,
+    ServerConfiguration, ServerProtocol, ServerRequest, ServerUsers, StreamReader, StreamWriter,
+    TlsStreamReader, TlsStreamWriter,
 };
 use anywhere_core::networking::protocols::tls::TlsServer;
 use anywhere_core::networking::protocols::vless::vision_udp::{Frame, Network, Status, Target};
@@ -46,56 +47,80 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-struct Certificate {
-    tls: Arc<TlsServer>,
+pub(super) struct Certificate<T> {
+    load: fn(&ServerConfiguration) -> io::Result<T>,
+    current: Mutex<Current<T>>,
+}
+
+struct Current<T> {
+    tls: Arc<T>,
     modified: [Option<SystemTime>; 2],
     checked: Instant,
 }
 
-pub(super) struct Server {
-    configuration: ServerConfiguration,
-    users: ServerUsers,
-    certificate: Mutex<Certificate>,
+pub(super) struct Server<T = TlsServer> {
+    pub configuration: ServerConfiguration,
+    pub users: ServerUsers,
+    pub certificate: Certificate<T>,
 }
 
-impl Server {
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let failed =
-            |kind, error: String| io::Error::new(kind, format!("{}: {error}", path.display()));
-        let malformed = |error: String| failed(io::ErrorKind::InvalidData, error);
-        let data = std::fs::read(path).map_err(|e| super::file_error(path, e))?;
-        let configuration: ServerConfiguration =
-            serde_json::from_slice(&data).map_err(|e| malformed(e.to_string()))?;
-        let users = ServerUsers::new(&configuration).map_err(|e| malformed(e.to_string()))?;
+pub(super) enum Loaded {
+    Tls(Server),
+    Hysteria(Server<QuicServerTls>),
+}
+
+pub(super) fn load(path: &Path) -> io::Result<Loaded> {
+    let failed = |kind, error: String| io::Error::new(kind, format!("{}: {error}", path.display()));
+    let malformed = |error: String| failed(io::ErrorKind::InvalidData, error);
+    let data = std::fs::read(path).map_err(|e| super::file_error(path, e))?;
+    let configuration: ServerConfiguration =
+        serde_json::from_slice(&data).map_err(|e| malformed(e.to_string()))?;
+    let users = ServerUsers::new(&configuration).map_err(|e| malformed(e.to_string()))?;
+    if configuration.protocol == ServerProtocol::Hysteria2 {
+        Server::new(configuration, users, ServerConfiguration::load_quic).map(Loaded::Hysteria)
+    } else {
+        Server::new(configuration, users, ServerConfiguration::load_tls).map(Loaded::Tls)
+    }
+    .map_err(|e| failed(e.kind(), e.to_string()))
+}
+
+impl Loaded {
+    pub fn listen(&self) -> SocketAddr {
+        match self {
+            Self::Tls(server) => server.configuration.listen,
+            Self::Hysteria(server) => server.configuration.listen,
+        }
+    }
+}
+
+impl<T> Server<T> {
+    fn new(
+        configuration: ServerConfiguration,
+        users: ServerUsers,
+        load: fn(&ServerConfiguration) -> io::Result<T>,
+    ) -> io::Result<Self> {
         let modified = modified(&configuration);
-        let tls = configuration
-            .load_tls()
-            .map_err(|e| failed(e.kind(), e.to_string()))?;
+        let current = Mutex::new(Current {
+            tls: Arc::new(load(&configuration)?),
+            modified,
+            checked: Instant::now(),
+        });
         Ok(Self {
-            users,
-            certificate: Mutex::new(Certificate {
-                tls: Arc::new(tls),
-                modified,
-                checked: Instant::now(),
-            }),
             configuration,
+            users,
+            certificate: Certificate { load, current },
         })
     }
+}
 
-    pub fn listen(&self) -> SocketAddr {
-        self.configuration.listen
-    }
-
-    fn tls(&self) -> Arc<TlsServer> {
-        let mut current = self
-            .certificate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+impl<T> Certificate<T> {
+    pub fn current(&self, configuration: &ServerConfiguration) -> Arc<T> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if current.checked.elapsed() >= CERTIFICATE_CHECK {
             current.checked = Instant::now();
-            let modified = modified(&self.configuration);
+            let modified = modified(configuration);
             if modified != current.modified {
-                match self.configuration.load_tls() {
+                match (self.load)(configuration) {
                     Ok(tls) => {
                         current.tls = Arc::new(tls);
                         current.modified = modified;
@@ -169,7 +194,11 @@ async fn handshake(
     Box<TlsStreamReader>,
     Box<TlsStreamWriter>,
 )> {
-    let mut handshake = server.tls().handshake().map_err(io::Error::other)?;
+    let mut handshake = server
+        .certificate
+        .current(&server.configuration)
+        .handshake()
+        .map_err(io::Error::other)?;
     let (reader, writer) = loop {
         read(stream, &mut handshake.input).await?;
         let progress = handshake.advance();
@@ -749,4 +778,4 @@ impl AnyTlsStream {
 
 #[cfg(test)]
 #[path = "tls_server_tests.rs"]
-mod tests;
+pub(super) mod tests;

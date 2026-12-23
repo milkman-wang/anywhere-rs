@@ -24,8 +24,8 @@ pub use policy::{RESOLVER_ADDRESS, RuleRouter, TunnelDns};
 pub use sealed::receive;
 pub use sniff::Protocol;
 pub use socket::{
-    ConnectReply, Destination, EncodePacket, Reply, ReplyEncoder, SocketIngress, StreamEvent,
-    StreamInput, UdpAssociation,
+    ConnectReply, Destination, EncodePacket, Reply, ReplyEncoder, SendPacket, SocketIngress,
+    StreamEvent, StreamInput, UdpAssociation,
 };
 pub use stats::{Throughput, TunnelStats};
 pub use throughput_test::{THROUGHPUT_TEST_ADDRESS, ThroughputTest};

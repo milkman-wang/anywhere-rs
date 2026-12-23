@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 
 [dev-dependencies]
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+http = "1"
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "0.1", features = ["no_thp"] }

@@ -6,9 +6,13 @@ use super::{Connection, Event};
 use crate::{
     error::{Error, TransportError, TransportErrorCode},
     packet::FrameType,
+    settings::Settings,
     stream::{self, MAX_STREAM_COUNT, Stream, StreamId},
     varint,
 };
+
+/// Every stream can hold this much, however busy the others are.
+const MIN_SEND_BUFFER_SIZE: usize = 16 * 1024;
 
 pub(super) fn enqueue(queue: &mut VecDeque<StreamId>, stream: &mut Stream) {
     if !stream.is_queued {
@@ -17,27 +21,47 @@ pub(super) fn enqueue(queue: &mut VecDeque<StreamId>, stream: &mut Stream) {
     }
 }
 
-fn send_capacity(stream: &Stream, max_buffer_size: usize) -> usize {
+/// Room for `stream` when the streams of its connection hold `total` bytes together.
+///
+/// A stream may hold as much as the others leave free, so that a single one gets half of the
+/// connection's buffer and idle ones take nothing. One that is full holds data of its own, whose
+/// acknowledgement will tell the writer about the room that others left.
+fn send_capacity(stream: &Stream, settings: &Settings, total: usize) -> usize {
     stream.send.as_ref().map_or(0, |send| {
-        max_buffer_size.saturating_sub(send.buffered_bytes())
+        let buffered = send.buffered_bytes();
+        let others = total.saturating_sub(buffered);
+        let share = settings
+            .max_connection_send_buffer_size
+            .saturating_sub(others)
+            / 2;
+        settings
+            .max_stream_send_buffer_size
+            .min(share.max(MIN_SEND_BUFFER_SIZE))
+            .saturating_sub(buffered)
     })
 }
 
 pub(super) fn notify_writable_if_needed(
     stream: &mut Stream,
-    max_buffer_size: usize,
+    settings: &Settings,
+    total: usize,
     events: &mut VecDeque<Event>,
 ) {
     if stream.wants_writable_event
         && !stream.is_write_closed
-        && send_capacity(stream, max_buffer_size) > 0
+        && send_capacity(stream, settings, total) > 0
     {
         stream.wants_writable_event = false;
         events.push_back(Event::StreamWritable(stream.id));
     }
 }
 
-fn shutdown_write(stream: &mut Stream, error_code: u64, queue: &mut VecDeque<StreamId>) {
+fn shutdown_write(
+    stream: &mut Stream,
+    error_code: u64,
+    queue: &mut VecDeque<StreamId>,
+    total: &mut usize,
+) {
     stream.set_application_error_code(error_code);
     if stream.has_sent_reset_stream || stream.is_all_send_data_acknowledged() {
         return;
@@ -47,6 +71,7 @@ fn shutdown_write(stream: &mut Stream, error_code: u64, queue: &mut VecDeque<Str
     stream.is_reset_stream_pending = true;
     stream.reset_stream_error_code = error_code;
     if let Some(send) = stream.send.as_mut() {
+        *total -= send.buffered_bytes();
         send.discard_all();
     }
     enqueue(queue, stream);
@@ -104,7 +129,7 @@ impl Connection {
         if *next_index >= max_streams {
             return Err(Error::StreamIdBlocked);
         }
-        let id = StreamId::new(*next_index, bidirectional, true);
+        let id = StreamId::new(*next_index, bidirectional, !self.is_server);
         *next_index += 1;
         self.streams.insert(
             id,
@@ -129,7 +154,7 @@ impl Connection {
                 if !stream.is_write_closed
                     && stream.send.as_ref().is_some_and(|send| !send.has_fin()) =>
             {
-                send_capacity(stream, self.settings.max_stream_send_buffer_size)
+                send_capacity(stream, &self.settings, self.stream_bytes_buffered)
             }
             _ => 0,
         }
@@ -143,12 +168,13 @@ impl Connection {
         if stream.is_write_closed || stream.has_sent_reset_stream {
             return Err(Error::StreamSendClosed);
         }
-        let capacity = send_capacity(stream, self.settings.max_stream_send_buffer_size);
+        let capacity = send_capacity(stream, &self.settings, self.stream_bytes_buffered);
         let Some(send) = stream.send.as_mut().filter(|send| !send.has_fin()) else {
             return Err(Error::StreamSendClosed);
         };
         let accepted = capacity.min(data.len());
         send.append(&data[..accepted]);
+        self.stream_bytes_buffered += accepted;
         if accepted < data.len() {
             stream.wants_writable_event = true;
         } else if fin {
@@ -169,7 +195,12 @@ impl Connection {
         if stream.send.is_none() {
             return Err(Error::InvalidArgument);
         }
-        shutdown_write(stream, error_code, &mut self.stream_send_queue);
+        shutdown_write(
+            stream,
+            error_code,
+            &mut self.stream_send_queue,
+            &mut self.stream_bytes_buffered,
+        );
         Ok(())
     }
 
@@ -190,7 +221,12 @@ impl Connection {
             shutdown_read(stream, error_code, &mut self.stream_send_queue);
         }
         if stream.send.is_some() {
-            shutdown_write(stream, error_code, &mut self.stream_send_queue);
+            shutdown_write(
+                stream,
+                error_code,
+                &mut self.stream_send_queue,
+                &mut self.stream_bytes_buffered,
+            );
         }
     }
 
@@ -265,7 +301,7 @@ impl Connection {
         frame_type: FrameType,
     ) -> Result<Option<&mut Stream>, TransportError> {
         let id = StreamId(raw_id);
-        let is_local = id.is_client_initiated();
+        let is_local = id.is_client_initiated() != self.is_server;
         let state_error = |reason| {
             TransportError::in_frame(TransportErrorCode::STREAM_STATE_ERROR, frame_type, reason)
         };
@@ -498,7 +534,9 @@ impl Connection {
         stream.is_write_closed = true;
         stream.has_received_stop_sending = true;
         if let Some(send) = stream.send.as_mut() {
+            let buffered = send.buffered_bytes();
             send.discard_all();
+            self.stream_bytes_buffered -= buffered;
         }
         if needs_reset && let Some(stream) = self.streams.get_mut(&id) {
             enqueue(&mut self.stream_send_queue, stream);

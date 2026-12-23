@@ -11,7 +11,9 @@ keywords = ["chacha20", "boringssl", "crypto"]
 categories = ["cryptography"]
 
 [dependencies]
+boring = "5"
 boring-sys = "5"
+foreign-types = "0.5"
 
 # The only crate that calls into BoringSSL directly, so it cannot inherit the
 # workspace-wide `unsafe_code = "forbid"`.

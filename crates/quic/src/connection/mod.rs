@@ -10,6 +10,8 @@ mod path_validation;
 mod receive;
 mod recovery;
 mod send;
+#[cfg(test)]
+mod server_tests;
 mod space;
 mod streams;
 mod tls;
@@ -37,7 +39,7 @@ use crate::{
     congestion::{self, Brutal, Controller, NewReno},
     crypto::{EncryptionLevel, PacketKeys},
     error::{CloseReason, Error},
-    id::{ConnectionId, StatelessResetToken},
+    id::{ConnectionId, StatelessResetKey, StatelessResetToken},
     packet::{MIN_INITIAL_DESTINATION_ID_LEN, Version},
     path::Path,
     random::Pcg32,
@@ -53,6 +55,7 @@ const MIN_PACKET_EXPANSION: usize = 22;
 const MIN_ARENA_PACKET_CAPACITY: usize = 1500;
 const ARENA_PACKETS_PER_CHUNK: usize = 4;
 const VERSION: Version = Version::V1;
+const AMPLIFICATION_FACTOR: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandshakePhase {
@@ -92,6 +95,7 @@ impl KeyUpdateState {
 }
 
 pub struct Connection {
+    is_server: bool,
     settings: Settings,
     local_transport_parameters: TransportParameters,
     remote_transport_parameters: Option<TransportParameters>,
@@ -110,7 +114,10 @@ pub struct Connection {
     controller: Box<dyn Controller>,
 
     handshake_phase: HandshakePhase,
+    /// Whether the peer needs no more proof of this endpoint's address.
     is_server_address_verified: bool,
+    /// A server sends at most three times what it received until this is set.
+    is_peer_address_verified: bool,
     has_processed_initial_packet: bool,
     has_received_transport_parameters: bool,
     has_received_retry: bool,
@@ -131,6 +138,7 @@ pub struct Connection {
     local_in_flight_count: usize,
     active: ActivePath,
     destination_ids: DestinationIdTracker,
+    reset_key: Option<StatelessResetKey>,
 
     path_validation: Option<PathValidation>,
     pending_path_responses: VecDeque<(u64, Path)>,
@@ -161,6 +169,8 @@ pub struct Connection {
     receive_window: u64,
     last_max_data_sent_at: Nanos,
     send_offset: u64,
+    /// Held in the send buffers of all streams.
+    stream_bytes_buffered: usize,
     send_max_offset: u64,
     send_last_blocked_offset: u64,
 
@@ -204,9 +214,24 @@ pub struct ConnectionBuilder {
     path: Path,
     tls: Box<dyn TlsProvider>,
     controller: Box<dyn Controller>,
+    client_id: Option<ConnectionId>,
+    reset_key: Option<StatelessResetKey>,
 }
 
 impl ConnectionBuilder {
+    /// Accepts a connection. The IDs are those of the client's first Initial packet.
+    pub fn accept(mut self, destination_id: ConnectionId, client_id: ConnectionId) -> Self {
+        self.destination_id = Some(destination_id);
+        self.client_id = Some(client_id);
+        self
+    }
+
+    /// Lets the endpoint reset the connection after it has lost its state.
+    pub fn stateless_reset_key(mut self, key: StatelessResetKey) -> Self {
+        self.reset_key = Some(key);
+        self
+    }
+
     pub fn settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
         self
@@ -239,11 +264,16 @@ impl ConnectionBuilder {
             .source_id
             .unwrap_or_else(|| ConnectionId::random(settings.local_connection_id_length));
 
+        let is_server = self.client_id.is_some();
+        let reset_token = match &self.reset_key {
+            Some(key) => key.token(&source_id),
+            None => StatelessResetToken::random(),
+        };
         let mut parameters = self.transport_parameters;
         parameters.initial_source_connection_id = Some(source_id);
-        parameters.original_destination_connection_id = None;
+        parameters.original_destination_connection_id = is_server.then_some(destination_id);
         parameters.retry_source_connection_id = None;
-        parameters.stateless_reset_token = None;
+        parameters.stateless_reset_token = is_server.then_some(reset_token);
         parameters.preferred_address = None;
         parameters.max_udp_payload_size = parameters
             .max_udp_payload_size
@@ -260,7 +290,7 @@ impl ConnectionBuilder {
 
         let mut spaces = Spaces::new();
         if let Some(initial) = spaces.initial.as_deref_mut() {
-            let (read, write) = PacketKeys::initial(&destination_id, VERSION, true);
+            let (read, write) = PacketKeys::initial(&destination_id, VERSION, !is_server);
             initial.read_keys = Some(Arc::new(read));
             initial.write_keys = Some(Arc::new(write));
         }
@@ -270,6 +300,8 @@ impl ConnectionBuilder {
             * ARENA_PACKETS_PER_CHUNK;
 
         Ok(Connection {
+            is_server,
+            reset_key: self.reset_key,
             peer_max_udp_payload_size: usize::MAX,
             peer_max_ack_delay: 0,
             peer_ack_delay_exponent: TransportParameters::DEFAULT_ACK_DELAY_EXPONENT,
@@ -284,7 +316,8 @@ impl ConnectionBuilder {
             tls: self.tls,
             controller,
             handshake_phase: HandshakePhase::Initial,
-            is_server_address_verified: false,
+            is_server_address_verified: is_server,
+            is_peer_address_verified: !is_server,
             has_processed_initial_packet: false,
             has_received_transport_parameters: false,
             has_received_retry: false,
@@ -301,14 +334,14 @@ impl ConnectionBuilder {
             local_ids: vec![LocalConnectionId {
                 id: source_id,
                 sequence: 0,
-                token: StatelessResetToken::random(),
+                token: reset_token,
                 retired_at: None,
             }],
             local_last_sequence: 0,
             local_in_flight_count: 0,
             active: ActivePath {
                 connection_id: RemoteConnectionId {
-                    id: destination_id,
+                    id: self.client_id.unwrap_or(destination_id),
                     sequence: 0,
                     token: None,
                 },
@@ -343,6 +376,7 @@ impl ConnectionBuilder {
             receive_window: parameters.initial_max_data,
             last_max_data_sent_at: time::NEVER,
             send_offset: 0,
+            stream_bytes_buffered: 0,
             send_max_offset: 0,
             send_last_blocked_offset: u64::MAX,
             congestion,
@@ -414,6 +448,8 @@ impl Connection {
             path,
             tls,
             controller: Box::new(NewReno::new()),
+            client_id: None,
+            reset_key: None,
         }
     }
 
@@ -438,6 +474,10 @@ impl Connection {
 
     pub fn remote_transport_parameters(&self) -> Option<&TransportParameters> {
         self.remote_transport_parameters.as_ref()
+    }
+
+    pub fn is_server(&self) -> bool {
+        self.is_server
     }
 
     pub fn state(&self) -> ConnectionState {
@@ -685,6 +725,22 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|validation| validation.path == *path)
             || self.destination_ids.is_retired_path(path)
+            || self.is_server && self.is_handshake_complete
+    }
+
+    /// How much a server may send before the client has proved its address.
+    fn unverified_send_allowance(&self) -> usize {
+        if self.is_peer_address_verified {
+            return usize::MAX;
+        }
+        let allowance = (AMPLIFICATION_FACTOR * self.statistics.bytes_received)
+            .saturating_sub(self.statistics.bytes_sent);
+        usize::try_from(allowance).unwrap_or(usize::MAX)
+    }
+
+    /// Initial packets fill a datagram, so less than one is of no use.
+    fn is_amplification_blocked(&self) -> bool {
+        self.unverified_send_allowance() < Settings::MIN_UDP_PAYLOAD_SIZE
     }
 
     fn is_local_id(&self, id: &ConnectionId) -> bool {

@@ -68,6 +68,40 @@ pub(super) fn tcp_request(address: &str) -> Bytes {
     frame.freeze()
 }
 
+/// The destination of a TCP request after its type, and the length of the request.
+pub(super) fn server_target(data: &[u8]) -> Result<Option<(String, usize)>> {
+    let field = |start: usize, limit: usize| {
+        let Some((length, width)) = varint::decode(&data[start..]) else {
+            return Ok(None);
+        };
+        if length > limit as u64 {
+            return Err(violation("oversized TCP request field"));
+        }
+        let start = start + width;
+        let end = start + length as usize;
+        Ok((data.len() >= end).then_some(start..end))
+    };
+    let Some(address) = field(0, MAX_ADDRESS)? else {
+        return Ok(None);
+    };
+    let Some(padding) = field(address.end, MAX_PADDING)? else {
+        return Ok(None);
+    };
+    let address = std::str::from_utf8(&data[address])
+        .ok()
+        .filter(|address| !address.is_empty())
+        .ok_or_else(|| violation("invalid destination"))?;
+    Ok(Some((address.to_owned(), padding.end)))
+}
+
+pub(super) fn server_response(failure: Option<&str>) -> Bytes {
+    let mut frame = BytesMut::new();
+    frame.put_u8(u8::from(failure.is_some()));
+    put_field(&mut frame, failure.unwrap_or("Connected").as_bytes());
+    put_field(&mut frame, &padding(128, 1023));
+    frame.freeze()
+}
+
 pub(super) async fn tcp_response(handshake: &mut Handshake) -> Result<()> {
     let status = handshake.read_exact(1).await?[0];
     let message = read_field(handshake, MAX_MESSAGE).await?;

@@ -4,6 +4,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+use anywhere_core::networking::protocols::hysteria::HysteriaServerStream;
 use anywhere_core::networking::protocols::server::{StreamReader, StreamWriter};
 use bytes::Bytes;
 use tokio::io::Interest;
@@ -132,6 +133,21 @@ impl SocketIngress {
         Ok(StreamInput { sender, end })
     }
 
+    /// Relays one TCP stream of a Hysteria2 connection.
+    pub fn hysteria(
+        &self,
+        stream: HysteriaServerStream,
+        source: SocketAddr,
+        destination: Destination,
+    ) -> io::Result<()> {
+        self.current()?.accept_hysteria(HysteriaStream {
+            stream,
+            source,
+            destination,
+            origin: self.origin,
+        })
+    }
+
     /// The factory runs once per admitted flow. Its socket and optional reply prefix
     /// live until idle expiry, eviction or the end of the association.
     pub fn associate(
@@ -185,7 +201,11 @@ pub enum Reply {
         output: mpsc::Sender<(u32, StreamEvent)>,
         encode: Box<EncodePacket>,
     },
+    /// An error ends the flow.
+    Direct(Box<SendPacket>),
 }
+
+pub type SendPacket = dyn Fn(&[u8]) -> io::Result<()> + Send + Sync;
 
 /// What a flow sends to a connection it shares with other flows.
 #[derive(Debug)]
@@ -231,6 +251,7 @@ impl Reply {
                 .send((*id, StreamEvent::Packet(encode(payload)?)))
                 .await
                 .map_err(|_| io::ErrorKind::BrokenPipe)?,
+            Self::Direct(send) => send(payload)?,
         }
         Ok(())
     }
@@ -358,23 +379,34 @@ impl Drop for Multiplexed {
     }
 }
 
+pub(crate) struct HysteriaStream {
+    pub stream: HysteriaServerStream,
+    pub source: SocketAddr,
+    pub destination: Destination,
+    pub origin: Origin,
+}
+
 pub(crate) enum Inbound {
     Tun(Arc<anywhere_ip::TcpStream>),
     Socket(Accepted),
     Multiplexed(Multiplexed),
+    Hysteria(Box<HysteriaServerStream>),
 }
 
 impl Inbound {
     pub fn open(&self) -> bool {
         match self {
             Self::Tun(stream) => stream.is_open(),
-            Self::Socket(_) | Self::Multiplexed(_) => true,
+            Self::Socket(_) | Self::Multiplexed(_) | Self::Hysteria(_) => true,
         }
     }
 
     /// Whether the client sends data before it learns the result of the connection.
     pub fn sends_first(&self) -> bool {
-        !matches!(self, Self::Socket(Accepted { reply: Some(_), .. }))
+        !matches!(
+            self,
+            Self::Socket(Accepted { reply: Some(_), .. }) | Self::Hysteria(_)
+        )
     }
 
     /// Whether one direction can continue after the other has ended.
@@ -382,18 +414,25 @@ impl Inbound {
         !matches!(self, Self::Multiplexed(_))
     }
 
-    /// Waits for the end of a multiplexed stream, which a blocked upload cannot notice.
+    /// Waits until the client has closed a stream in both directions, which a blocked upload
+    /// or an idle download cannot notice.
     /// Returns whether it was aborted.
     pub async fn ended(&self) -> bool {
         match self {
             Self::Multiplexed(stream) => stream.ended.clone().changed().await.is_ok(),
+            Self::Hysteria(stream) => {
+                stream.stopped().await;
+                false
+            }
             _ => std::future::pending().await,
         }
     }
 
     pub fn abort(&self) {
-        if let Self::Tun(stream) = self {
-            stream.abort();
+        match self {
+            Self::Tun(stream) => stream.abort(),
+            Self::Hysteria(stream) => stream.abort(),
+            _ => {}
         }
     }
 
@@ -410,6 +449,11 @@ impl Inbound {
                 let _ = stream.send(StreamEvent::Finished).await;
                 true
             }
+            Self::Hysteria(stream) => {
+                // It fails if the client wants no more data, which is as good as delivery.
+                let _ = stream.finish().await;
+                true
+            }
         }
     }
 
@@ -424,6 +468,11 @@ impl Inbound {
                 let result = result.map(drop);
                 stream.send(StreamEvent::Opened(result)).await.is_ok()
             }
+            Self::Hysteria(stream) => {
+                // A client may send a request and close the stream without waiting.
+                let _ = stream.respond(result.map(drop)).await;
+                true
+            }
             _ => true,
         }
     }
@@ -431,7 +480,7 @@ impl Inbound {
     pub async fn deny(&self) {
         match self {
             Self::Tun(stream) => stream.abandon(),
-            Self::Socket(_) | Self::Multiplexed(_) => {
+            Self::Socket(_) | Self::Multiplexed(_) | Self::Hysteria(_) => {
                 self.respond(Err(io::ErrorKind::PermissionDenied.into()))
                     .await;
             }
@@ -446,6 +495,7 @@ impl Inbound {
                 stream.closed.store(data.is_none(), Relaxed);
                 Ok(data)
             }
+            Self::Hysteria(stream) => stream.receive().await.map_err(|_| ()),
             Self::Socket(Accepted {
                 stream,
                 sealed: Some(sealed),

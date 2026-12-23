@@ -67,6 +67,23 @@ Accept Trojan, VLESS or AnyTLS clients over TLS 1.3 with `--server FILE`. It com
 
 `protocol` is `trojan`, `vless` or `anytls`. Trojan and AnyTLS users have a `password` instead of `uuid` and `flow`. `name`, `flow` and `alpn` are optional, and a VLESS user with a flow must use it for TCP. All three carry UDP: VLESS as XUDP or plain packets, and AnyTLS as UDP over TCP. VLESS also accepts Mux.Cool. A renewed certificate is picked up within ten minutes, and other changes need a restart. A client with wrong credentials is disconnected. There is no fallback to a web server, no REALITY and no transport other than raw TCP.
 
+With `"protocol": "hysteria2"` the same option accepts Hysteria 2 clients over UDP:
+
+```json
+{
+  "protocol": "hysteria2",
+  "listen": "[::]:443",
+  "users": [{"name": "phone", "password": "<openssl rand -base64 16>"}],
+  "certificate": "/etc/ssl/fullchain.crt",
+  "key": "/etc/ssl/private.key",
+  "up_mbps": 500,
+  "down_mbps": 500,
+  "obfuscation": {"type": "salamander", "password": "<openssl rand -base64 16>"}
+}
+```
+
+The client sends the password alone. `up_mbps` and `down_mbps` are the server's own limits, unlimited by default. A client that states its bandwidth is sent the lower of both with Brutal, and others get BBR, as does everyone with `"ignore_client_bandwidth": true`. `obfuscation` is `salamander` or `gecko`. Anyone without a valid password sees an HTTP/3 server that answers 404. Each UDP session relays per destination. Port hopping works with a firewall redirect, and there is no masquerade.
+
 On Linux, `--tproxy PORT` binds transparent TCP and UDP sockets on `[::]` for both families. Specify `--tproxy 0.0.0.0:12345` for IPv4 only. Grant `CAP_NET_ADMIN` and allow binding privileged ports for UDP replies when required. The listener reads the original destination and sends replies from that address and port. Each flow retains its reply socket until it expires or closes.
 
 ```sh

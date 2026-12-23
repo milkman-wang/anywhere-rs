@@ -71,12 +71,13 @@ pub(super) struct StreamState {
 }
 
 impl StreamState {
-    pub fn new(id: StreamId) -> Self {
+    pub fn new(id: StreamId, is_server: bool) -> Self {
+        let is_local = id.is_server_initiated() == is_server;
         Self {
             changed: Arc::new(Notify::new()),
             buffer: Inbox::default(),
-            eof: id.is_unidirectional() && id.is_client_initiated(),
-            finished: id.is_unidirectional() && id.is_server_initiated(),
+            eof: id.is_unidirectional() && is_local,
+            finished: id.is_unidirectional() && !is_local,
             read_error: None,
             write_error: None,
         }
@@ -184,12 +185,14 @@ impl QuicStream {
     }
 
     pub async fn receive(&self) -> Result<Option<Bytes>> {
-        if self.id.is_unidirectional() && self.id.is_client_initiated() {
-            return Err(stream_error("cannot read a send-only stream"));
-        }
         let shared = self.connection.shared();
         shared
             .wait(&self.changed, |session| {
+                if self.id.is_unidirectional()
+                    && self.id.is_server_initiated() == session.engine.is_server()
+                {
+                    return Err(stream_error("cannot read a send-only stream"));
+                }
                 let stream = self.state(session)?;
                 if let Some(data) = stream.buffer.pop() {
                     let length = data.len();
@@ -204,6 +207,44 @@ impl QuicStream {
                 Ok(stream.eof.then_some(None))
             })
             .await
+    }
+
+    /// Waits until the peer accepts no more data.
+    pub async fn stopped(&self) {
+        let shared = self.connection.shared();
+        let _ = shared
+            .wait(&self.changed, |session| {
+                Ok(self.state(session)?.write_error.is_some().then_some(()))
+            })
+            .await;
+    }
+
+    /// Delivers what was sent and refuses further data, like closing a socket.
+    /// An incomplete write resets the stream instead.
+    pub fn close(&self, code: u64) {
+        let Ok(_writer) = self.writer.try_lock() else {
+            return self.reset(code);
+        };
+        let _ = self.connection.shared().with(|session| {
+            let stream = self.state(session)?;
+            let unread = std::mem::take(&mut stream.buffer).len;
+            let finishes = !stream.finished && stream.write_error.is_none();
+            let stops = !stream.eof && stream.read_error.is_none();
+            stream.finished = true;
+            stream.read_error.get_or_insert(QuicError::StreamReset {
+                application_code: code,
+            });
+            session.wakeups.stream(&self.changed);
+            session.wakeups.flush = true;
+            session.engine.extend_receive_window(self.id, unread);
+            if finishes {
+                let _ = session.engine.send(self.id, &[], true);
+            }
+            if stops {
+                let _ = session.engine.stop_sending(self.id, code);
+            }
+            Ok(())
+        });
     }
 
     pub fn reset(&self, code: u64) {

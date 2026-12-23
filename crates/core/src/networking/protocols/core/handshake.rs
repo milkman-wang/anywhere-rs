@@ -119,4 +119,8 @@ impl ProxyConnection for PrefixedConnection {
             .take();
         self.transport.cancel();
     }
+
+    fn close(&self) {
+        self.transport.close();
+    }
 }

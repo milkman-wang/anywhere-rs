@@ -8,8 +8,8 @@ use boring::error::ErrorStack;
 use boring::ex_data::Index;
 use boring::pkey::PKey;
 use boring::ssl::{
-    AlpnError, HandshakeError, MidHandshakeSslStream, Ssl, SslContext, SslMethod, SslOptions,
-    SslSessionCacheMode, SslStream, SslVersion, select_next_proto,
+    AlpnError, HandshakeError, MidHandshakeSslStream, Ssl, SslContext, SslContextBuilder,
+    SslMethod, SslOptions, SslSessionCacheMode, SslStream, SslVersion, select_next_proto,
 };
 use boring::x509::X509;
 use bytes::{Buf, Bytes, BytesMut};
@@ -50,64 +50,73 @@ impl std::fmt::Debug for TlsServer {
     }
 }
 
+/// Takes a PEM chain with the leaf first and its PEM key.
+pub(crate) fn server_context(
+    certificates: &[u8],
+    key: &[u8],
+    alpn: &[String],
+) -> Result<SslContextBuilder> {
+    let mut protocols = Vec::new();
+    for protocol in alpn {
+        let length = u8::try_from(protocol.len())
+            .ok()
+            .filter(|length| *length != 0)
+            .ok_or_else(|| failed("invalid ALPN protocol"))?;
+        protocols.push(length);
+        protocols.extend_from_slice(protocol.as_bytes());
+    }
+    let mut chain = X509::stack_from_pem(certificates)
+        .map_err(|error| failed(format!("certificate: {error}")))?
+        .into_iter();
+    let leaf = chain
+        .next()
+        .ok_or_else(|| failed("the certificate file has no certificate"))?;
+    let key = PKey::private_key_from_pem(key).map_err(|error| failed(format!("key: {error}")))?;
+    let build = || -> std::result::Result<_, ErrorStack> {
+        let mut builder = SslContext::builder(SslMethod::tls())?;
+        builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        builder.set_session_cache_mode(SslSessionCacheMode::OFF);
+        // A ticket would use the first sequence number of the application keys.
+        builder.set_options(SslOptions::NO_TICKET);
+        builder.set_certificate(&leaf)?;
+        for certificate in chain {
+            builder.add_extra_chain_cert(certificate)?;
+        }
+        builder.set_private_key(&key)?;
+        builder.check_private_key()?;
+        if !protocols.is_empty() {
+            builder.set_alpn_select_callback(move |_, offered| {
+                // Continue without ALPN when nothing matches.
+                select_server_protocol(&protocols, offered).ok_or(AlpnError::NOACK)
+            });
+        }
+        Ok(builder)
+    };
+    build().map_err(failed)
+}
+
 impl TlsServer {
     /// Takes a PEM chain with the leaf first and its PEM key.
     pub fn new(certificates: &[u8], key: &[u8], alpn: &[String]) -> Result<Self> {
-        let mut protocols = Vec::new();
-        for protocol in alpn {
-            let length = u8::try_from(protocol.len())
-                .ok()
-                .filter(|length| *length != 0)
-                .ok_or_else(|| failed("invalid ALPN protocol"))?;
-            protocols.push(length);
-            protocols.extend_from_slice(protocol.as_bytes());
-        }
-        let mut chain = X509::stack_from_pem(certificates)
-            .map_err(|error| failed(format!("certificate: {error}")))?
-            .into_iter();
-        let leaf = chain
-            .next()
-            .ok_or_else(|| failed("the certificate file has no certificate"))?;
-        let key =
-            PKey::private_key_from_pem(key).map_err(|error| failed(format!("key: {error}")))?;
-        let build = || -> std::result::Result<_, ErrorStack> {
-            let mut builder = SslContext::builder(SslMethod::tls())?;
-            builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
-            builder.set_session_cache_mode(SslSessionCacheMode::OFF);
-            // A ticket would use the first sequence number of the application keys.
-            builder.set_options(SslOptions::NO_TICKET);
-            builder.set_certificate(&leaf)?;
-            for certificate in chain {
-                builder.add_extra_chain_cert(certificate)?;
+        let mut builder = server_context(certificates, key, alpn)?;
+        let secrets = Ssl::new_ex_index::<Secrets>().map_err(failed)?;
+        builder.set_keylog_callback(move |ssl, line| {
+            let mut fields = line.split(' ');
+            let side = match fields.next() {
+                Some(CLIENT_SECRET) => 0,
+                Some(SERVER_SECRET) => 1,
+                _ => return,
+            };
+            if let Some(store) = ssl.ex_data(secrets)
+                && let Some(secret) = fields.nth(1).and_then(hex::decode)
+            {
+                store.lock().unwrap_or_else(PoisonError::into_inner)[side] = secret;
             }
-            builder.set_private_key(&key)?;
-            builder.check_private_key()?;
-            if !protocols.is_empty() {
-                builder.set_alpn_select_callback(move |_, offered| {
-                    // Continue without ALPN when nothing matches.
-                    select_server_protocol(&protocols, offered).ok_or(AlpnError::NOACK)
-                });
-            }
-            let secrets = Ssl::new_ex_index::<Secrets>()?;
-            builder.set_keylog_callback(move |ssl, line| {
-                let mut fields = line.split(' ');
-                let side = match fields.next() {
-                    Some(CLIENT_SECRET) => 0,
-                    Some(SERVER_SECRET) => 1,
-                    _ => return,
-                };
-                if let Some(store) = ssl.ex_data(secrets)
-                    && let Some(secret) = fields.nth(1).and_then(hex::decode)
-                {
-                    store.lock().unwrap_or_else(PoisonError::into_inner)[side] = secret;
-                }
-            });
-            Ok(Self {
-                context: builder.build(),
-                secrets,
-            })
-        };
-        build().map_err(failed)
+        });
+        Ok(Self {
+            context: builder.build(),
+            secrets,
+        })
     }
 
     pub fn handshake(&self) -> Result<TlsServerHandshake> {

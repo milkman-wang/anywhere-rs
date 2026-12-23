@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use crate::journal::{Meter, now};
 use crate::output::Output;
 use crate::sniff::{self, Detection};
-use crate::socket::{Accepted, Destination, Inbound, Multiplexed};
+use crate::socket::{Accepted, Destination, HysteriaStream, Inbound, Multiplexed};
 use crate::throughput_test::{THROUGHPUT_TEST_HOST, ThroughputTest};
 use crate::{
     AddressLookup, Decision, Flow, FlowState, Origin, Protocol, Request, Route, Router,
@@ -828,6 +828,13 @@ impl Relay {
             .await;
     }
 
+    pub async fn hysteria_tcp(&self, request: HysteriaStream) {
+        let (flow, target) = self.requested(request.source, &request.destination, request.origin);
+        let _counted = Counted::new(&self.socket_connections);
+        self.forward_tcp(Inbound::Hysteria(Box::new(request.stream)), flow, target)
+            .await;
+    }
+
     fn requested(
         &self,
         source: SocketAddr,
@@ -1087,6 +1094,16 @@ impl Relay {
                         meter.download(len);
                         continue;
                     }
+                    Inbound::Hysteria(stream) => {
+                        let len = data.len();
+                        if stream.send(data).await.is_err() {
+                            // The upload may still have data to deliver.
+                            return std::future::pending().await;
+                        }
+                        self.output.stats.downloaded.fetch_add(len as u64, Relaxed);
+                        meter.download(len);
+                        continue;
+                    }
                     Inbound::Tun(stream) => stream,
                 };
                 let mut remaining = data;
@@ -1139,7 +1156,12 @@ impl Relay {
                 meter.finish(FlowState::IdleTimeout);
                 return;
             }
-            Some((_, false)) => false,
+            Some((_, false)) => {
+                if let Inbound::Hysteria(_) = stream {
+                    remote.reset_on_drop();
+                }
+                false
+            }
             Some((uploaded, true)) => {
                 // Framed proxies may have no half-close. Once Vision is direct,
                 // keep the same idle timeout as a plain TCP connection.
@@ -1154,11 +1176,18 @@ impl Relay {
                 {
                     meter.set_limit(Duration::from_secs(1));
                 }
-                tokio::select! {
-                    ended = &mut upload, if !uploaded => ended,
-                    ended = &mut download, if uploaded => ended,
-                    () = meter.expired() => true,
+                let (ended, delivered) = tokio::select! {
+                    ended = &mut upload, if !uploaded => (ended, ended),
+                    ended = &mut download, if uploaded => (ended, true),
+                    () = meter.expired() => (true, uploaded),
+                    _ = stream.ended(), if uploaded && stream.half_closes() => (true, true),
+                };
+                if delivered {
+                    remote.close();
+                } else if let Inbound::Hysteria(_) = stream {
+                    remote.reset_on_drop();
                 }
+                ended
             }
         };
         if clean {
@@ -1304,6 +1333,13 @@ impl Connection {
             && let Ok(stream) = tcp.stream()
         {
             let _ = socket2::SockRef::from(&*stream).set_linger(Some(Duration::ZERO));
+        }
+    }
+
+    /// Dropping a proxy connection discards data that is still on its way.
+    fn close(&self) {
+        if let Self::Proxy(proxy) = self {
+            proxy.close();
         }
     }
 

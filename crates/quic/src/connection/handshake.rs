@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use super::{Connection, ConnectionState, Event, HandshakeAction, KeyUpdateState, VERSION};
+use super::{
+    Connection, ConnectionState, Event, HandshakeAction, KeyUpdateState, VERSION,
+    control::ControlFrame,
+};
 use crate::{
     crypto::{CipherSuite, EncryptionLevel, PacketKeys},
     error::{Error, TlsAlert, TlsError, TransportError, TransportErrorCode},
@@ -42,6 +45,9 @@ impl Connection {
         data: &[u8],
         level: EncryptionLevel,
     ) -> Result<(), TransportError> {
+        if self.is_server {
+            self.start_handshake_if_needed()?;
+        }
         let actions = self
             .tls
             .receive_crypto_data(data, level)
@@ -90,7 +96,14 @@ impl Connection {
                     self.is_awaiting_peer_verification = true;
                     self.emit(Event::PeerVerificationRequested { certificates });
                 }
-                HandshakeAction::HandshakeComplete => self.complete_tls_handshake()?,
+                HandshakeAction::HandshakeComplete => {
+                    self.complete_tls_handshake()?;
+                    if self.is_server && !self.is_handshake_confirmed {
+                        self.pending_control_frames
+                            .push_back(ControlFrame::HandshakeDone);
+                        self.confirm_handshake(self.latest_time);
+                    }
+                }
             }
         }
         Ok(())
@@ -131,7 +144,17 @@ impl Connection {
         if parameters.initial_source_connection_id != Some(self.active.connection_id.id) {
             return Err(mismatch("initial_source_connection_id mismatch"));
         }
-        if parameters.original_destination_connection_id != Some(self.original_destination_id) {
+        if self.is_server {
+            if parameters.original_destination_connection_id.is_some()
+                || parameters.stateless_reset_token.is_some()
+                || parameters.preferred_address.is_some()
+                || parameters.retry_source_connection_id.is_some()
+            {
+                return Err(mismatch("server parameter from a client"));
+            }
+        } else if parameters.original_destination_connection_id
+            != Some(self.original_destination_id)
+        {
             return Err(mismatch("original_destination_connection_id mismatch"));
         }
         if self.has_received_retry {
@@ -147,7 +170,10 @@ impl Connection {
         self.peer_max_ack_delay = duration_nanos(parameters.max_ack_delay);
         self.peer_ack_delay_exponent = parameters.ack_delay_exponent;
         self.peer_max_idle_timeout = duration_nanos(parameters.max_idle_timeout);
-        self.peer_max_datagram_frame_size = parameters.max_datagram_frame_size;
+        self.peer_max_datagram_frame_size = match parameters.max_datagram_frame_size {
+            0 => self.settings.assumed_max_datagram_frame_size,
+            size => size,
+        };
         self.peer_active_connection_id_limit = parameters.active_connection_id_limit;
         self.has_received_transport_parameters = true;
         self.local_bidi_max_streams = parameters.initial_max_streams_bidi;

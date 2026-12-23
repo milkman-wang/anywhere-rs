@@ -49,6 +49,7 @@ pub(crate) enum SentFrame {
     RetireConnectionId {
         sequence: u64,
     },
+    HandshakeDone,
     PathChallenge,
     PathResponse,
 }

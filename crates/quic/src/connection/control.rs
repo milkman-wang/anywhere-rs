@@ -28,6 +28,7 @@ pub(super) enum ControlFrame {
     RetireConnectionId {
         sequence: u64,
     },
+    HandshakeDone,
 }
 
 impl ControlFrame {
@@ -46,6 +47,7 @@ impl ControlFrame {
             Self::StreamDataBlocked { id, limit } => SentFrame::StreamDataBlocked { id, limit },
             Self::NewConnectionId { sequence, .. } => SentFrame::NewConnectionId { sequence },
             Self::RetireConnectionId { sequence } => SentFrame::RetireConnectionId { sequence },
+            Self::HandshakeDone => SentFrame::HandshakeDone,
         }
     }
 
@@ -65,6 +67,7 @@ impl ControlFrame {
                 token,
             } => writer.write_new_connection_id(*sequence, 0, id, token),
             Self::RetireConnectionId { sequence } => writer.write_retire_connection_id(*sequence),
+            Self::HandshakeDone => writer.write_handshake_done(),
         }
     }
 }

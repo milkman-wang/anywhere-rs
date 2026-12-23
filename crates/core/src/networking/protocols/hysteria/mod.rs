@@ -2,6 +2,7 @@ mod configuration;
 mod obfuscation;
 mod pool;
 mod protocol;
+mod server;
 mod session;
 mod udp;
 
@@ -12,6 +13,7 @@ pub use configuration::{
     HysteriaRuntimeConfiguration,
 };
 pub(super) use pool::Pool;
+pub use server::{HysteriaHandler, HysteriaResponder, HysteriaServer, HysteriaServerStream};
 pub(super) use session::Session;
 
 fn error(reason: ProxyError) -> Error {

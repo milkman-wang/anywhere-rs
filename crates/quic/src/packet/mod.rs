@@ -4,6 +4,7 @@ mod frame;
 mod frame_writer;
 mod header;
 mod initial_peek;
+mod invariants;
 mod retry;
 
 pub(crate) use builder::{PacketBuilder, PacketSpec};
@@ -15,6 +16,7 @@ pub(crate) use header::{
     packet_number,
 };
 pub use initial_peek::{CryptoFragment, InitialPeek, PeekError};
+pub use invariants::Invariants;
 pub(crate) use retry::{
     MIN_STATELESS_RESET_LEN, negotiated_versions, retry_token, stateless_reset_token,
 };

@@ -23,6 +23,12 @@ The key is 32 bytes (`chacha20::KEY_LEN`) and the nonce 12 (`chacha20::NONCE_LEN
 is 32 bits and wraps on overflow. Nothing is authenticated: use the ChaCha20-Poly1305 AEAD of `boring`
 for anything that is not a keystream by specification.
 
+## QUIC handshakes
+
+`quic::ServerHandshake` runs the server side of a TLS 1.3 handshake for QUIC. `quic::enable` prepares
+the `SslContextBuilder` of `boring`. `receive(level, data)` takes CRYPTO data and returns the traffic
+secrets and the data to send as `Output`s, or the alert that closes the connection.
+
 ## Requirements
 
 Rust 1.88 or later. `boring-sys` builds BoringSSL from source, which needs CMake, a C and C++ compiler

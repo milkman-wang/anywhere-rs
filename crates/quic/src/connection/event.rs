@@ -35,6 +35,8 @@ pub enum Event {
         maximum_streams: u64,
     },
     PathValidated(Path),
+    /// A client sent from a new address.
+    PeerMoved(Path),
     PathValidationFailed(Path),
     PathValidationAborted(Path),
     ConnectionClosed(CloseReason),

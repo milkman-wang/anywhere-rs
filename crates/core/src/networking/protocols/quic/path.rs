@@ -8,6 +8,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 
 use super::driver::Shared;
+use super::server::Accepted;
 use super::{QuicConnection, connection_error, quic_error};
 use crate::networking::transport::{
     DatagramTransport, Dialer, RawBatch, UdpDiagnostics, UdpTransport, socket_host,
@@ -44,6 +45,11 @@ pub trait PacketCodec: Send + Sync + 'static {
     fn seal(&self, packet: Bytes, sealed: &mut Vec<Bytes>) -> Result<()>;
 
     fn open(&self, packet: Bytes) -> Result<Option<Bytes>>;
+
+    /// Like `open` for a socket with more than one peer.
+    fn open_from(&self, _source: SocketAddr, packet: Bytes) -> Result<Option<Bytes>> {
+        self.open(packet)
+    }
 }
 
 pub(super) type Codec = Option<Arc<dyn PacketCodec>>;
@@ -74,9 +80,18 @@ fn decode(codec: &Codec, start: usize, packets: &mut Vec<Bytes>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn seal(codec: &dyn PacketCodec, packets: &[Bytes]) -> Result<Vec<Bytes>> {
+    let mut sealed = Vec::with_capacity(packets.len());
+    for packet in packets {
+        codec.seal(packet.clone(), &mut sealed)?;
+    }
+    Ok(sealed)
+}
+
 pub(super) enum Carrier<T: DatagramTransport> {
     Fixed(T),
     Direct(watch::Receiver<Sockets>, Codec),
+    Accepted(Accepted),
 }
 
 impl<T: DatagramTransport> Carrier<T> {
@@ -89,6 +104,11 @@ impl<T: DatagramTransport> Carrier<T> {
         let (mut reader, codec) = match self {
             Self::Fixed(transport) => return (None, transport.receive_batch(limit, packets).await),
             Self::Direct(paths, codec) => (paths.clone(), codec),
+            Self::Accepted(accepted) => {
+                let (path, packet) = accepted.receive().await;
+                packets.push(packet);
+                return (Some(path), Ok(()));
+            }
         };
         let start = packets.len();
         loop {
@@ -124,19 +144,14 @@ impl<T: DatagramTransport> Carrier<T> {
     pub async fn send(&self, path: Path, data: &[Bytes]) -> Result<()> {
         match self {
             Self::Fixed(transport) => transport.send_batch(data).await,
+            Self::Accepted(accepted) => accepted.send(path, data).await,
             Self::Direct(paths, codec) => {
                 let socket = paths.borrow().lookup(path).cloned();
                 let Some(socket) = socket else {
                     return Ok(());
                 };
                 match codec {
-                    Some(codec) => {
-                        let mut sealed = Vec::with_capacity(data.len());
-                        for packet in data {
-                            codec.seal(packet.clone(), &mut sealed)?;
-                        }
-                        socket.udp.send_batch(&sealed).await
-                    }
+                    Some(codec) => socket.udp.send_batch(&seal(&**codec, data)?).await,
                     None => socket.udp.send_batch(data).await,
                 }
             }

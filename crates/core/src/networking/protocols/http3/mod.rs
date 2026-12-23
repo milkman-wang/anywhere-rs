@@ -1,3 +1,4 @@
+mod server;
 mod stream;
 mod transport;
 
@@ -10,6 +11,7 @@ use h3::error::{Code, StreamError};
 use http::Request;
 use tokio::task::AbortHandle;
 
+pub(crate) use self::server::Server;
 pub use self::stream::Stream;
 use self::transport::Transport;
 use crate::networking::protocols::quic::QuicConnection;

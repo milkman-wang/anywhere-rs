@@ -4,6 +4,7 @@ use std::task::{Context, Poll, ready};
 use bytes::{Buf, Bytes};
 use h3::error::Code;
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
+use tokio::sync::mpsc;
 
 use crate::networking::protocols::quic::{QuicConnection, QuicStream};
 use crate::networking::transport::BoxFuture;
@@ -56,7 +57,12 @@ pub(super) struct Transport {
     open_bi: Pending<QuicStream>,
     accept_uni: Pending<QuicStream>,
     accept_bi: Pending<QuicStream>,
+    /// A server chooses the streams that carry HTTP.
+    requests: Option<Requests>,
 }
+
+/// Streams with the data that was already read from them.
+pub(super) type Requests = mpsc::Receiver<(QuicStream, Bytes)>;
 
 impl Transport {
     pub fn new(connection: QuicConnection) -> Self {
@@ -66,6 +72,14 @@ impl Transport {
             open_bi: None,
             accept_uni: None,
             accept_bi: None,
+            requests: None,
+        }
+    }
+
+    pub fn with_requests(connection: QuicConnection, requests: Requests) -> Self {
+        Self {
+            requests: Some(requests),
+            ..Self::new(connection)
         }
     }
 }
@@ -96,6 +110,12 @@ impl quic::Connection<Bytes> for Transport {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Io, ConnectionErrorIncoming>> {
+        if let Some(requests) = &mut self.requests {
+            return match ready!(requests.poll_recv(cx)) {
+                Some((stream, data)) => Poll::Ready(Ok(Io::resume(stream, data))),
+                None => Poll::Pending,
+            };
+        }
         poll(&mut self.accept_bi, cx, || {
             let connection = self.connection.clone();
             Box::pin(async move { connection.accept_bi().await })
@@ -152,6 +172,14 @@ impl Io {
             write: None,
             finish: None,
         }
+    }
+
+    fn resume(stream: QuicStream, data: Bytes) -> Self {
+        let mut io = Self::new(stream);
+        if !data.is_empty() {
+            io.read = Some(Box::pin(async move { Ok(Some(data)) }));
+        }
+        io
     }
 
     fn id(&self) -> StreamId {

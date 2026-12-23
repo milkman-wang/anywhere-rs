@@ -34,6 +34,17 @@ pub(in super::super) async fn within<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(20), future).await.unwrap()
 }
 
+/// Binds TCP and UDP to the same port. Another program may have one of them.
+fn bind_pair<T>(udp: impl Fn(SocketAddr) -> io::Result<T>) -> (TcpListener, T) {
+    std::iter::repeat_with(|| {
+        let tcp = bind_tcp("[::]:0".parse().unwrap(), None).unwrap();
+        udp(tcp.local_addr().unwrap()).map(|udp| (tcp, udp))
+    })
+    .take(20)
+    .find_map(Result::ok)
+    .unwrap()
+}
+
 fn serve(method: &str, password: &str, users: &[&str], config: TunnelConfig) -> Server {
     let users: Vec<_> = users.iter().map(|p| json!({"password": p})).collect();
     let options = json!({
@@ -41,16 +52,15 @@ fn serve(method: &str, password: &str, users: &[&str], config: TunnelConfig) -> 
     });
     let server = ShadowsocksServer::new(&serde_json::from_value(options).unwrap()).unwrap();
     let server = Arc::new(server);
-    let tcp = bind_tcp("[::]:0".parse().unwrap(), None).unwrap();
-    let address = tcp.local_addr().unwrap();
-    let udp = bind_udp(address, None).unwrap();
+    let (tcp, udp) = bind_pair(|address| bind_udp(address, None));
+    let port = tcp.local_addr().unwrap().port();
     let device = TunDevice::start_sockets(Dialer::system(), config).unwrap();
     let mut tasks = JoinSet::new();
     tasks.spawn(serve_tcp(tcp, server.clone(), device.sockets()));
     tasks.spawn(serve_udp(udp, server, device.sockets()));
     Server {
         device,
-        port: address.port(),
+        port,
         tasks,
     }
 }
@@ -90,11 +100,12 @@ pub(in super::super) async fn open(device: &TunDevice, destination: Destination)
 
 /// Greets TCP clients, then echoes until they close their side. Echoes UDP packets.
 pub(in super::super) async fn echo() -> (u16, JoinSet<()>) {
-    let tcp = bind_tcp("[::]:0".parse().unwrap(), None).unwrap();
-    let address = tcp.local_addr().unwrap();
-    let udp = socket(address, Type::DGRAM, None).unwrap();
-    udp.bind(&address.into()).unwrap();
-    let udp = UdpSocket::from_std(udp.into()).unwrap();
+    let (tcp, udp) = bind_pair(|address| {
+        let udp = socket(address, Type::DGRAM, None)?;
+        udp.bind(&address.into())?;
+        UdpSocket::from_std(udp.into())
+    });
+    let port = tcp.local_addr().unwrap().port();
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
         loop {
@@ -114,7 +125,7 @@ pub(in super::super) async fn echo() -> (u16, JoinSet<()>) {
             udp.send_to(&data[..n], source).await.unwrap();
         }
     });
-    (address.port(), tasks)
+    (port, tasks)
 }
 
 pub(in super::super) fn destinations(port: u16) -> [Destination; 3] {

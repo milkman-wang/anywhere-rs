@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -49,7 +50,11 @@ impl PacketCodec for Codec {
     }
 
     fn open(&self, packet: Bytes) -> Result<Option<Bytes>> {
-        Ok(Codec::open(self, packet))
+        Ok(Codec::open(self, packet, None))
+    }
+
+    fn open_from(&self, source: SocketAddr, packet: Bytes) -> Result<Option<Bytes>> {
+        Ok(Codec::open(self, packet, Some(source)))
     }
 }
 
@@ -74,7 +79,7 @@ impl<T: DatagramTransport> DatagramTransport for Obfuscated<T> {
     async fn receive(&self) -> Result<Bytes> {
         loop {
             tokio::task::consume_budget().await;
-            if let Some(packet) = self.codec.open(self.transport.receive().await?) {
+            if let Some(packet) = self.codec.open(self.transport.receive().await?, None) {
                 return Ok(packet);
             }
         }
@@ -138,7 +143,7 @@ impl Codec {
         packet.freeze()
     }
 
-    fn open(&self, data: Bytes) -> Option<Bytes> {
+    fn open(&self, data: Bytes, source: Option<SocketAddr>) -> Option<Bytes> {
         if data.len() <= SALT_LEN {
             return None;
         }
@@ -148,7 +153,7 @@ impl Codec {
         if let Some(gecko) = &self.gecko
             && data[0] & 0x80 != 0
         {
-            gecko.accept(data)
+            gecko.accept(data, source)
         } else {
             Some(data)
         }
@@ -159,7 +164,7 @@ struct Gecko {
     min: usize,
     max: usize,
     id: AtomicU8,
-    fragments: Mutex<Reassembly<u8>>,
+    fragments: Mutex<Reassembly<(Option<SocketAddr>, u8)>>,
 }
 
 impl Gecko {
@@ -192,7 +197,7 @@ impl Gecko {
             .collect()
     }
 
-    fn accept(&self, data: Bytes) -> Option<Bytes> {
+    fn accept(&self, data: Bytes, source: Option<SocketAddr>) -> Option<Bytes> {
         let &[_, id, info, hi, lo, ..] = data.as_ref() else {
             return None;
         };
@@ -204,7 +209,7 @@ impl Gecko {
         self.fragments
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, info >> 4, count, data.slice(start..))
+            .insert((source, id), info >> 4, count, data.slice(start..))
     }
 }
 

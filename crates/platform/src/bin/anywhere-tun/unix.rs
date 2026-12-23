@@ -1,3 +1,5 @@
+#[path = "hysteria_server.rs"]
+mod hysteria_server;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod linux;
@@ -44,8 +46,9 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
     --socks-auth USER:PASS        Require username/password authentication
     --ss-server FILE              Shadowsocks 2022 TCP/UDP server, configured in JSON:
                                   listen, method, password, users, tcp, udp
-    --server FILE                 Trojan, VLESS or AnyTLS server over TLS 1.3, configured in JSON:
-                                  protocol, listen, users, certificate, key, alpn
+    --server FILE                 Trojan, VLESS, AnyTLS or Hysteria2 server, configured in JSON:
+                                  protocol, listen, users, certificate, key, alpn,
+                                  up_mbps, down_mbps, ignore_client_bandwidth, obfuscation
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
     --rules reads ordered JSON rules with their outbounds, geosite and geoip (see README).
     Configure routes and exclude outbound sockets before starting.
@@ -162,11 +165,8 @@ impl Files {
         self.ss_server.as_deref().map(ss_server::load).transpose()
     }
 
-    fn load_server(&self) -> io::Result<Option<tls_server::Server>> {
-        self.server
-            .as_deref()
-            .map(tls_server::Server::load)
-            .transpose()
+    fn load_server(&self) -> io::Result<Option<tls_server::Loaded>> {
+        self.server.as_deref().map(tls_server::load).transpose()
     }
 
     fn load(&self) -> io::Result<(TunnelProfile, TunnelConfig)> {
@@ -297,17 +297,23 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     let mark = None;
     if let Some(server) = server {
         let address = server.listen();
-        let tcp = ss_server::bind_tcp(address, mark).map_err(|e| {
+        let failed = |e: io::Error| {
             io::Error::new(
                 e.kind(),
                 format!("Cannot bind the server on {address}: {e}"),
             )
-        })?;
-        listeners.spawn(tls_server::serve(
-            tcp,
-            server,
-            device.sockets().with_origin(Origin::Server),
-        ));
+        };
+        let sockets = device.sockets().with_origin(Origin::Server);
+        match server {
+            tls_server::Loaded::Tls(server) => {
+                let tcp = ss_server::bind_tcp(address, mark).map_err(failed)?;
+                listeners.spawn(tls_server::serve(tcp, server, sockets));
+            }
+            tls_server::Loaded::Hysteria(server) => {
+                let udp = ss_server::bind_udp(address, mark).map_err(failed)?;
+                listeners.spawn(hysteria_server::serve(udp, server, sockets));
+            }
+        }
     }
     if let Some((config, server)) = ss_server {
         let address = config.listen;

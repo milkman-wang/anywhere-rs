@@ -210,12 +210,18 @@ impl Connection {
         for _ in 0..target.saturating_sub(count).min(in_flight_room) {
             self.local_last_sequence += 1;
             let id = loop {
-                let candidate = ConnectionId::random(self.original_source_id.len());
+                let mut candidate = ConnectionId::random(self.original_source_id.len());
+                if self.is_server {
+                    candidate.copy_prefix(&self.original_source_id);
+                }
                 if !self.is_local_id(&candidate) {
                     break candidate;
                 }
             };
-            let token = StatelessResetToken::random();
+            let token = match &self.reset_key {
+                Some(key) => key.token(&id),
+                None => StatelessResetToken::random(),
+            };
             let sequence = self.local_last_sequence;
             self.local_ids.push(LocalConnectionId {
                 id,

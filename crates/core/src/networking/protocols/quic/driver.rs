@@ -232,7 +232,8 @@ impl Shared {
                     if queue.len() >= MAX_UNACCEPTED {
                         session.engine.shutdown_stream(id, 0);
                     } else {
-                        session.streams.insert(id, StreamState::new(id));
+                        let is_server = session.engine.is_server();
+                        session.streams.insert(id, StreamState::new(id, is_server));
                         queue.push_back(id);
                         session.wakeups.accept = true;
                     }
@@ -284,6 +285,8 @@ impl Shared {
                 Event::ConnectionClosed(reason) => {
                     return Err(closed(reason, session.engine.is_handshake_complete()));
                 }
+                // Packets already carry the new path.
+                Event::PeerMoved(_) => {}
                 Event::PathValidated(path) => {
                     if let Some(network) = &mut session.network {
                         network.finish(path, Ok(()))?;
@@ -299,11 +302,26 @@ impl Shared {
         Ok(())
     }
 
+    /// Processes packets that another task has read.
+    pub fn receive<'a>(&self, packets: impl Iterator<Item = (Path, &'a [u8])>) {
+        let result = self.with(|session| {
+            let now = self.now();
+            for (path, packet) in packets {
+                session.engine.receive(packet, path, now);
+                self.events(session)?;
+            }
+            session.wakeups.flush = true;
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.stop(error, None);
+        }
+    }
+
     async fn read(
         self: &Arc<Self>,
         transport: &Carrier<impl DatagramTransport>,
-        dialer: &Dialer,
-        name: &str,
+        peer: Option<&(Dialer, String)>,
     ) -> Result<()> {
         let mut packets = Vec::with_capacity(BATCH_SIZE);
         let mut processed = 0;
@@ -335,8 +353,10 @@ impl Shared {
                 Ok(session.certificates.take())
             })?;
             drop(raw);
-            if let Some(chain) = certificates {
-                self.verify_peer(chain, dialer.clone(), name.to_owned());
+            if let Some(chain) = certificates
+                && let Some((dialer, name)) = peer
+            {
+                self.verify_peer(chain, dialer.clone(), name.clone());
             }
             // Reads, writes and timers share a select loop. Give ACKs and MAX_STREAM_DATA
             // a chance to run before a busy socket exhausts the cooperative budget.
@@ -470,8 +490,8 @@ impl Shared {
     pub async fn run(
         self: Arc<Self>,
         carrier: Carrier<impl DatagramTransport>,
-        dialer: Dialer,
-        name: String,
+        // Only a client verifies its peer.
+        peer: Option<(Dialer, String)>,
     ) {
         // Random polling may process two full batches before sending an ACK.
         // On Linux, service expired timers and pending feedback first.
@@ -482,12 +502,12 @@ impl Shared {
             () = self.shutdown.notified() => Ok(()),
             result = self.timers() => result,
             result = self.write(&carrier) => result,
-            result = self.read(&carrier, &dialer, &name) => result,
+            result = self.read(&carrier, peer.as_ref()) => result,
         };
         #[cfg(not(target_os = "linux"))]
         let outcome = tokio::select! {
             () = self.shutdown.notified() => Ok(()),
-            result = self.read(&carrier, &dialer, &name) => result,
+            result = self.read(&carrier, peer.as_ref()) => result,
             result = self.write(&carrier) => result,
             result = self.timers() => result,
         };
@@ -598,7 +618,7 @@ mod tests {
         let carrier = Carrier::Fixed(Busy);
         tokio::select! {
             biased;
-            result = shared.read(&carrier, &dialer, "localhost") => panic!("{result:?}"),
+            result = shared.read(&carrier, None) => panic!("{result:?}"),
             () = shared.flush.notified() => {}
         }
         let connection = super::super::QuicConnection(Arc::new(super::super::Owner(shared)));

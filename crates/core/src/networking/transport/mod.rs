@@ -10,6 +10,7 @@ mod udp_batch;
 pub(crate) use udp_batch::RawBatch;
 #[cfg(target_os = "linux")]
 mod udp_buffers;
+mod udp_listener;
 mod udp_transport;
 
 #[cfg(target_os = "linux")]
@@ -27,6 +28,7 @@ pub use metrics::{
 pub use path_ledger::abandon_stranded;
 pub use tcp_transport::TcpTransport;
 pub(crate) use tcp_transport::record_read_limit;
+pub(crate) use udp_listener::{ReceiveBuffer, UdpListener};
 pub use udp_transport::{UdpDiagnostics, UdpSourcePort, UdpTransport};
 
 use std::io;

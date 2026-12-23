@@ -120,6 +120,16 @@ fn milliseconds(duration: Duration) -> u64 {
 impl TransportParameters {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128);
+        if let Some(connection_id) = &self.original_destination_connection_id {
+            put_bytes(
+                &mut out,
+                id::ORIGINAL_DESTINATION_CONNECTION_ID,
+                connection_id.as_bytes(),
+            );
+        }
+        if let Some(token) = &self.stateless_reset_token {
+            put_bytes(&mut out, id::STATELESS_RESET_TOKEN, token.as_bytes());
+        }
         if !self.max_idle_timeout.is_zero() {
             put_integer(
                 &mut out,

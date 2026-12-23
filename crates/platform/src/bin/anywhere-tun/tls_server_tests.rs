@@ -16,7 +16,7 @@ const UUID: &str = "11111111-2222-4333-8444-555555555555";
 const VISION: &str = "xtls-rprx-vision";
 
 /// The tests may run on another machine than the build.
-fn file(name: &str) -> PathBuf {
+pub(in super::super) fn file(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("anywhere-{}-{name}", std::process::id()));
     let data = match name {
         "test_key.pem" => include_str!("test_key.pem"),
@@ -39,6 +39,13 @@ fn options(protocol: &str, user: Value) -> Value {
 }
 
 fn load(options: &Value) -> io::Result<Server> {
+    parse(options).map(|server| match server {
+        Loaded::Tls(server) => server,
+        Loaded::Hysteria(_) => panic!("another protocol"),
+    })
+}
+
+pub(in super::super) fn parse(options: &Value) -> io::Result<Loaded> {
     // Tests run in parallel.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let name = format!(
@@ -48,7 +55,7 @@ fn load(options: &Value) -> io::Result<Server> {
     );
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, options.to_string()).unwrap();
-    let server = Server::load(&path);
+    let server = super::load(&path);
     std::fs::remove_file(path).unwrap();
     server
 }
@@ -318,17 +325,26 @@ fn configuration_and_certificate_renewal() {
     unknown["users"].as_array_mut().unwrap().remove(0);
     assert!(load(&unknown).is_err());
 
-    let tls = server.tls();
+    let tls = server.certificate.current(&server.configuration);
     let expire = |server: &mut Server| {
-        let certificate = server.certificate.get_mut().unwrap();
+        let certificate = server.certificate.current.get_mut().unwrap();
         certificate.checked = Instant::now().checked_sub(CERTIFICATE_CHECK).unwrap();
         certificate.modified = [None; 2];
     };
-    assert!(Arc::ptr_eq(&tls, &server.tls()));
+    assert!(Arc::ptr_eq(
+        &tls,
+        &server.certificate.current(&server.configuration)
+    ));
     expire(&mut server);
-    assert!(!Arc::ptr_eq(&tls, &server.tls()));
-    let tls = server.tls();
+    assert!(!Arc::ptr_eq(
+        &tls,
+        &server.certificate.current(&server.configuration)
+    ));
+    let tls = server.certificate.current(&server.configuration);
     server.configuration.key = "/nonexistent".into();
     expire(&mut server);
-    assert!(Arc::ptr_eq(&tls, &server.tls()));
+    assert!(Arc::ptr_eq(
+        &tls,
+        &server.certificate.current(&server.configuration)
+    ));
 }

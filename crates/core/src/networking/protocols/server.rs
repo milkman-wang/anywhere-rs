@@ -1,4 +1,4 @@
-//! Accepts Trojan, VLESS and AnyTLS clients over TLS 1.3.
+//! Accepts Trojan, VLESS and AnyTLS clients over TLS 1.3, and Hysteria2 clients over QUIC.
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -7,6 +7,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use serde::Deserialize;
 
 use super::core::socks_address::{self, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6};
+use super::hysteria::HysteriaObfuscation;
+use super::quic::QuicServerTls;
 use super::shadowsocks::{ShadowsocksServerReader, ShadowsocksServerWriter};
 use super::tls::{TlsServer, TlsServerReader, TlsServerWriter};
 use super::trojan::{COMMAND_TCP, COMMAND_UDP, password_key};
@@ -26,6 +28,7 @@ pub enum ServerProtocol {
     Trojan,
     Vless,
     AnyTls,
+    Hysteria2,
 }
 
 impl ServerProtocol {
@@ -34,6 +37,7 @@ impl ServerProtocol {
             Self::Trojan => Wire::Trojan,
             Self::Vless => Wire::Vless,
             Self::AnyTls => Wire::AnyTls,
+            Self::Hysteria2 => Wire::Hysteria,
         }
     }
 
@@ -59,6 +63,13 @@ pub struct ServerConfiguration {
     pub key: PathBuf,
     #[serde(default)]
     pub alpn: Vec<String>,
+    /// Limits for Hysteria2 connections, from the server's side. A client may ask for less.
+    pub up_mbps: Option<u32>,
+    pub down_mbps: Option<u32>,
+    /// Hysteria2 clients then use BBR in both directions.
+    #[serde(default)]
+    pub ignore_client_bandwidth: bool,
+    pub obfuscation: Option<HysteriaObfuscation>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -66,7 +77,7 @@ pub struct ServerConfiguration {
 pub struct ServerUser {
     #[serde(default)]
     pub name: String,
-    /// Trojan and AnyTLS.
+    /// Trojan, AnyTLS and Hysteria2.
     pub password: Option<String>,
     /// VLESS.
     pub uuid: Option<String>,
@@ -75,12 +86,22 @@ pub struct ServerUser {
 
 impl ServerConfiguration {
     pub fn load_tls(&self) -> std::io::Result<TlsServer> {
+        let [certificate, key] = self.read_certificate()?;
+        TlsServer::new(&certificate, &key, &self.alpn).map_err(std::io::Error::other)
+    }
+
+    /// The same certificate for Hysteria2.
+    pub fn load_quic(&self) -> std::io::Result<QuicServerTls> {
+        let [certificate, key] = self.read_certificate()?;
+        QuicServerTls::new(&certificate, &key, &["h3".into()]).map_err(std::io::Error::other)
+    }
+
+    fn read_certificate(&self) -> std::io::Result<[Vec<u8>; 2]> {
         let read = |path: &PathBuf| {
             std::fs::read(path)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
         };
-        TlsServer::new(&read(&self.certificate)?, &read(&self.key)?, &self.alpn)
-            .map_err(std::io::Error::other)
+        Ok([read(&self.certificate)?, read(&self.key)?])
     }
 }
 
@@ -88,6 +109,7 @@ impl ServerConfiguration {
 enum Users {
     Trojan(HashSet<Vec<u8>>),
     AnyTls(HashSet<Vec<u8>>),
+    Hysteria2(HashSet<Vec<u8>>),
     /// Whether the user has Vision.
     Vless(HashMap<Uuid, bool>),
 }
@@ -116,6 +138,23 @@ impl ServerUsers {
         }
         if configuration.users.is_empty() {
             return Err(protocol.invalid("the server needs a user"));
+        }
+        let hysteria = protocol == ServerProtocol::Hysteria2;
+        if hysteria && !configuration.alpn.is_empty()
+            || !hysteria
+                && (configuration.up_mbps.is_some()
+                    || configuration.down_mbps.is_some()
+                    || configuration.ignore_client_bandwidth
+                    || configuration.obfuscation.is_some())
+        {
+            return Err(protocol.invalid("an option belongs to another protocol"));
+        }
+        if configuration
+            .obfuscation
+            .as_ref()
+            .is_some_and(|obfuscation| obfuscation.password().is_empty())
+        {
+            return Err(protocol.invalid("the obfuscation needs a password"));
         }
         let mut passwords = HashSet::new();
         let mut ids = HashMap::new();
@@ -157,8 +196,14 @@ impl ServerUsers {
         Ok(Self(match protocol {
             ServerProtocol::Trojan => Users::Trojan(passwords),
             ServerProtocol::AnyTls => Users::AnyTls(passwords),
+            ServerProtocol::Hysteria2 => Users::Hysteria2(passwords),
             ServerProtocol::Vless => Users::Vless(ids),
         }))
+    }
+
+    pub(super) fn has_hysteria_user(&self, password: &[u8]) -> bool {
+        let key = digest(HashAlgorithm::Sha256, &[password]);
+        matches!(&self.0, Users::Hysteria2(users) if users.contains(&key))
     }
 
     /// Consumes a complete request. `None` asks for more data.
@@ -171,6 +216,7 @@ impl ServerUsers {
             Users::Trojan(users) => trojan(data, users, address)?,
             Users::AnyTls(users) => anytls(data, users)?,
             Users::Vless(users) => vless(data, users, address)?,
+            Users::Hysteria2(_) => return Err(ServerProtocol::Hysteria2.violation("not a stream")),
         };
         let Some((length, request, vision)) = parsed else {
             return Ok(None);

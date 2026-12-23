@@ -1,5 +1,7 @@
 use std::fmt;
 
+use boring::hash::hmac_sha256;
+
 use crate::random;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -31,6 +33,12 @@ impl ConnectionId {
         id.len = len as u8;
         random::fill(&mut id.bytes[..len]);
         id
+    }
+
+    /// Keeps the first half of another ID, which identifies the connection to its endpoint.
+    pub(crate) fn copy_prefix(&mut self, other: &Self) {
+        let len = self.len().min(other.len()) / 2;
+        self.bytes[..len].copy_from_slice(&other.bytes[..len]);
     }
 
     pub fn len(&self) -> usize {
@@ -88,6 +96,31 @@ impl StatelessResetToken {
 
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
+    }
+}
+
+/// Derives reset tokens from connection IDs, so that an endpoint can end connections of
+/// an earlier process.
+#[derive(Clone)]
+pub struct StatelessResetKey([u8; 32]);
+
+impl StatelessResetKey {
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+
+    pub fn token(&self, id: &ConnectionId) -> StatelessResetToken {
+        let hash = hmac_sha256(&self.0, id.as_bytes())
+            .expect("HMAC accepts keys and messages of any length");
+        let mut token = [0; StatelessResetToken::LEN];
+        token.copy_from_slice(&hash[..StatelessResetToken::LEN]);
+        StatelessResetToken(token)
+    }
+}
+
+impl fmt::Debug for StatelessResetKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("StatelessResetKey(..)")
     }
 }
 

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -46,7 +47,7 @@ fn brutal_upload(client: u64, server: &str) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_tuning(tuning: &mut QuicTuning, buffers: Option<&str>) {
+pub(super) fn linux_tuning(tuning: &mut QuicTuning, buffers: Option<&str>) {
     const MIB: u64 = 1024 * 1024;
     let params = &mut tuning.parameters;
     let settings = &mut tuning.settings;
@@ -254,6 +255,7 @@ impl Session {
                 handshake_timeout(dialer, Wire::Hysteria, async {
                     let stream = TcpStream {
                         stream: self.0.quic.open_bi().await?,
+                        is_closed: AtomicBool::new(false),
                         _session: self.clone(),
                     };
                     let transport = AnyByteTransport::new(stream);
@@ -296,6 +298,7 @@ async fn connect_over(
 
 struct TcpStream {
     stream: QuicStream,
+    is_closed: AtomicBool,
     _session: Session,
 }
 
@@ -313,7 +316,14 @@ impl ByteTransport for TcpStream {
     }
 
     fn cancel(&self) {
-        self.stream.reset(0x100);
+        if !self.is_closed.load(Ordering::Relaxed) {
+            self.stream.reset(0x100);
+        }
+    }
+
+    fn close(&self) {
+        self.is_closed.store(true, Ordering::Relaxed);
+        self.stream.close(0x100);
     }
 }
 
@@ -376,6 +386,10 @@ impl ProxyConnection for EarlyStream {
 
     fn cancel(&self) {
         self.transport.cancel();
+    }
+
+    fn close(&self) {
+        self.transport.close();
     }
 }
 

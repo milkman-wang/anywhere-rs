@@ -90,10 +90,13 @@ impl Stream {
         self.receive.as_ref().map_or(0, ReceiveBuffer::read_offset)
     }
 
+    /// A reset discards the data. From then on, only its own acknowledgement counts.
     pub(crate) fn is_all_send_data_acknowledged(&self) -> bool {
-        self.send
-            .as_ref()
-            .is_none_or(SendBuffer::is_all_acknowledged)
+        !self.has_sent_reset_stream
+            && self
+                .send
+                .as_ref()
+                .is_none_or(SendBuffer::is_all_acknowledged)
     }
 
     pub(crate) fn has_read_everything(&self) -> bool {

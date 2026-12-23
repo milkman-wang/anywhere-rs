@@ -19,7 +19,9 @@ use tokio::task::{self, JoinHandle, JoinSet};
 use crate::journal::{FlowReport, now};
 use crate::output::Output;
 use crate::relay::{PRESSURE_LOG_INTERVAL, Relay, Throttle};
-use crate::socket::{Accepted, Destination, Multiplexed, ReturnPath, SocketIngress};
+use crate::socket::{
+    Accepted, Destination, HysteriaStream, Multiplexed, ReturnPath, SocketIngress,
+};
 use crate::udp::{Datagram, Key, UdpPlane};
 use crate::{Origin, OutboundPacket, PacketReceiver, ThroughputTest, TunnelConfig, TunnelStats};
 
@@ -392,6 +394,7 @@ enum Incoming {
     Tun(PendingConnection),
     Socket(Accepted),
     Multiplexed(Multiplexed),
+    Hysteria(Box<HysteriaStream>),
 }
 
 #[derive(Debug)]
@@ -410,6 +413,10 @@ impl Ingress {
 
     pub(crate) fn accept_multiplexed(&self, stream: Multiplexed) -> io::Result<()> {
         self.accept_stream(Incoming::Multiplexed(stream))
+    }
+
+    pub(crate) fn accept_hysteria(&self, stream: HysteriaStream) -> io::Result<()> {
+        self.accept_stream(Incoming::Hysteria(Box::new(stream)))
     }
 
     fn accept_stream(&self, stream: Incoming) -> io::Result<()> {
@@ -523,6 +530,9 @@ async fn dispatch(
                     }
                     Incoming::Multiplexed(stream) => {
                         tcp.spawn(async move { relay.multiplexed_tcp(stream).await; });
+                    }
+                    Incoming::Hysteria(stream) => {
+                        tcp.spawn(async move { relay.hysteria_tcp(*stream).await; });
                     }
                 }
             }

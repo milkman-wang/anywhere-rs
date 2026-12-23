@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Protocols, transports and data models of Anywhere"
 
 [dependencies]
+anywhere-crypto.workspace = true
 anywhere-quic.workspace = true
 blake2 = "0.10"
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }

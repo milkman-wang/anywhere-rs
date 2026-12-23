@@ -159,10 +159,13 @@ impl Connection {
                     let Some(send) = stream.send.as_mut() else {
                         continue;
                     };
+                    let buffered = send.buffered_bytes();
                     send.mark_acknowledged(offset, length, fin);
+                    self.stream_bytes_buffered -= buffered - send.buffered_bytes();
                     notify_writable_if_needed(
                         stream,
-                        self.settings.max_stream_send_buffer_size,
+                        &self.settings,
+                        self.stream_bytes_buffered,
                         &mut self.events,
                     );
                     self.close_stream_if_done(id);
@@ -308,6 +311,9 @@ impl Connection {
                 SentFrame::RetireConnectionId { sequence } => {
                     self.requeue_control_frame(ControlFrame::RetireConnectionId { sequence });
                 }
+                SentFrame::HandshakeDone => {
+                    self.requeue_control_frame(ControlFrame::HandshakeDone);
+                }
                 SentFrame::Ack
                 | SentFrame::Ping
                 | SentFrame::PathChallenge
@@ -352,7 +358,7 @@ impl Connection {
                 .local_ids
                 .iter()
                 .any(|local| local.sequence == sequence && local.retired_at.is_none()),
-            ControlFrame::RetireConnectionId { .. } => true,
+            ControlFrame::RetireConnectionId { .. } | ControlFrame::HandshakeDone => true,
         }
     }
 
@@ -378,6 +384,11 @@ impl Connection {
             && self.pto_eliciting_count(EncryptionLevel::Handshake) == 0
             && (self.pto_eliciting_count(EncryptionLevel::Application) == 0
                 || !self.is_handshake_confirmed);
+        if self.is_amplification_blocked() {
+            // The next datagram from the client starts the timer again.
+            self.loss_detection_timer = time::NEVER;
+            return;
+        }
         if has_nothing_to_probe && (self.is_server_address_verified || self.is_handshake_confirmed)
         {
             self.loss_detection_timer = time::NEVER;
@@ -423,6 +434,14 @@ impl Connection {
             self.handle_loss(loss, level, now);
             self.set_loss_detection_timer(now);
             return;
+        }
+        // The client cannot read the Handshake packets of a server without its Initial ones.
+        if self.is_server
+            && self.pto_eliciting_count(EncryptionLevel::Initial) > 0
+            && self.pto_eliciting_count(EncryptionLevel::Handshake) > 0
+            && let Some(space) = self.spaces.get_mut(EncryptionLevel::Initial)
+        {
+            space.sent.probe_packets_left = HANDSHAKE_PROBE_PACKETS;
         }
         let has_write_keys = |level| {
             self.space(level)

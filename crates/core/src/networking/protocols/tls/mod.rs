@@ -17,6 +17,7 @@ pub use client::TlsClient;
 pub use key_derivation::Tls13CipherSuite;
 pub use reality::RealityClient;
 pub use record_connection::TlsRecordConnection;
+pub(crate) use server::server_context;
 pub use server::{
     TLS_PAYLOAD_LEN, TLS_RECORD_LEN, TlsServer, TlsServerHandshake, TlsServerReader,
     TlsServerWriter,

@@ -1,11 +1,11 @@
 # anywhere-quic
 
-A client-side QUIC version 1 implementation for user-space TUN tunnels, written in Rust for Linux and
-Android. It covers RFC 9000, RFC 9001, RFC 9002 and RFC 9221 (DATAGRAM frames).
+A QUIC version 1 implementation for user-space tunnels, written in Rust for Linux and Android. It
+covers RFC 9000, RFC 9001, RFC 9002 and RFC 9221 (DATAGRAM frames).
 
 The crate performs no I/O of its own. The caller owns the UDP socket, the clock, the timers and the
 TLS 1.3 handshake; `Connection` turns received datagrams into events and produces the datagrams to send.
-It contains no `unsafe` code, no server role and no platform-specific code.
+It contains no `unsafe` code and no platform-specific code.
 
 ## Usage
 
@@ -35,6 +35,14 @@ timer.arm(connection.next_timeout());
 `Connection::builder(transport_parameters, path, tls)` additionally takes `Settings`, a congestion
 controller and explicit connection IDs before `build(now)`. When the timer fires, call
 `handle_timeout(now)`, drain the events and run the write sequence again.
+
+### Server
+
+`ConnectionBuilder::accept` builds the other role from the client's first Initial packet. The caller
+owns the endpoint: `Invariants` reads the connection IDs of a datagram to find its connection, and
+builds Version Negotiation and Stateless Reset packets for those that have none. Give every
+connection the same `StatelessResetKey`, and a common prefix to its connection IDs. Until the
+client's address is validated, a connection sends at most three times what it received.
 
 ## Driving a connection
 
@@ -147,16 +155,15 @@ alive. Copy a payload that is going to sit in a queue for long.
 
 ## Exclusions
 
-These parts of the RFCs are optional for a client or apply only to servers and are not implemented.
+These optional parts of the RFCs are not implemented.
 
 | Feature | RFC | Behaviour |
 | --- | --- | --- |
-| Server role | RFC 9000 §8, §19.20 | Client-only. Retry packets and `HANDSHAKE_DONE` are consumed, never generated, and no anti-amplification limit is applied. |
-| 0-RTT | RFC 9001 §4.6 | The client never sends 0-RTT packets. |
+| Address validation with tokens | RFC 9000 §8.1 | A server sends neither Retry nor `NEW_TOKEN`. The handshake validates the address. |
+| 0-RTT | RFC 9001 §4.6 | A client never sends 0-RTT packets, and a server rejects them. |
 | ECN | RFC 9000 §13.4 | Outgoing packets are not marked, ACK frames carry no ECN counts and received counts are ignored. |
 | `NEW_TOKEN` | RFC 9000 §8.1.3 | Tokens are parsed and discarded. A Retry token is used only for the connection that received it. |
 | Preferred address | RFC 9000 §9.6 | The parameter is decoded, but the client never migrates to it. |
-| Sending a Stateless Reset | RFC 9000 §10.3 | Resets from the peer are detected; the client never sends one. |
 | Skipping packet numbers | RFC 9000 §21.4 | Packet numbers are always consecutive. |
 
 QUIC version 2, compatible version negotiation and greasing the QUIC bit are not implemented;
