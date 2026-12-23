@@ -12,6 +12,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 #[derive(Clone, Default)]
 pub(super) struct Options {
     pub tun: Option<String>,
+    pub tproxy: Option<SocketAddr>,
     pub vnet: bool,
     pub writers: Option<usize>,
     pub fwmark: Option<u32>,
@@ -44,6 +45,16 @@ impl Options {
                         .and_then(|s| s.parse().ok())
                         .filter(|&n| n <= 4)
                         .ok_or_else(invalid)?,
+                );
+            }
+            "--tproxy" if self.tproxy.is_none() => {
+                let arg = value()?;
+                self.tproxy = Some(
+                    super::listener(
+                        arg.to_str().ok_or_else(invalid)?,
+                        std::net::Ipv6Addr::UNSPECIFIED.into(),
+                    )
+                    .ok_or_else(invalid)?,
                 );
             }
             "--tun" if self.tun.is_none() => {

@@ -10,6 +10,9 @@ mod madvise;
 mod router;
 #[path = "socks.rs"]
 mod socks;
+#[cfg(target_os = "linux")]
+#[path = "tproxy.rs"]
+mod tproxy;
 
 use std::env;
 use std::fs;
@@ -38,6 +41,7 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
     Configure routes and exclude outbound sockets before starting.
     Linux options:
+      --tproxy [ADDR:]PORT       Transparent TCP/UDP (default [::], dual stack)
       --tun NAME                 Attach an existing persistent interface
       --vnet-hdr                 Use 10-byte virtio headers and TCP offload
       --tun-writers 0..4         Use separate writers (0 shares the reader task)
@@ -75,8 +79,8 @@ fn listener(value: &str, default: std::net::IpAddr) -> Option<SocketAddr> {
 impl Files {
     fn use_tun(&self) -> bool {
         #[cfg(any(target_os = "linux", test))]
-        if self.router.tun.is_some() {
-            return true;
+        if self.router.tun.is_some() || self.router.tproxy.is_some() {
+            return self.router.tun.is_some() || self.stdin_tun;
         }
         self.stdin_tun || self.socks.is_none()
     }
@@ -241,6 +245,21 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
             io::Error::new(e.kind(), format!("Cannot bind SOCKS5 on {address}: {e}"))
         })?;
         listeners.spawn(socks::serve(listener, device.sockets(), files.auth.clone()));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(address) = files.router.tproxy {
+        let (tcp, udp) = tproxy::bind(address).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Cannot bind TPROXY on {address} (requires CAP_NET_ADMIN): {e}"),
+            )
+        })?;
+        listeners.spawn(tproxy::serve(
+            tcp,
+            udp,
+            device.sockets(),
+            files.router.fwmark,
+        ));
     }
     #[cfg(target_os = "linux")]
     let mut timer = files.router.timer();
