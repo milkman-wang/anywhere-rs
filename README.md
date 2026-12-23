@@ -37,6 +37,21 @@ anywhere-tun --proxy node.json --socks 127.0.0.1:1080 --socks-auth 'user:pass'
 
 CONNECT and UDP ASSOCIATE preserve domain names for routing and for proxies that resolve names remotely. A direct route or an IP fallback rule may perform a local lookup. Each UDP association uses its own port, accepts the TCP peer's IP and the requested or first valid source port, and ends when the control connection closes. Fragmented SOCKS datagrams and BIND are unsupported. Passwords are visible in process arguments and travel in cleartext. Keep this listener on a trusted network.
 
+Accept Shadowsocks 2022 clients over TCP and UDP with `--ss-server FILE`. It combines with every other listener and uses the configured route, or connects directly with `--direct`:
+
+```json
+{
+  "listen": "[::]:23333",
+  "method": "2022-blake3-aes-128-gcm",
+  "password": "<openssl rand -base64 16>",
+  "users": [{"name": "phone", "password": "<openssl rand -base64 16>"}],
+  "tcp": true,
+  "udp": true
+}
+```
+
+`users`, `tcp` and `udp` are optional. With users, a client's password is `server password:user password`, and the method must be an AES one. The other methods, `2022-blake3-aes-256-gcm` and `2022-blake3-chacha20-poly1305`, need 32-byte keys. The clocks of both sides may differ by 30 seconds at most. The file is read once at startup, and `--check` validates it.
+
 On Linux, `--tproxy PORT` binds transparent TCP and UDP sockets on `[::]` for both families. Specify `--tproxy 0.0.0.0:12345` for IPv4 only. Grant `CAP_NET_ADMIN` and allow binding privileged ports for UDP replies when required. The listener reads the original destination and sends replies from that address and port. Each flow retains its reply socket until it expires or closes.
 
 ```sh
