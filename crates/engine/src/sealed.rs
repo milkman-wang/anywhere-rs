@@ -139,7 +139,11 @@ async fn fill(stream: &TcpStream, reader: &mut ShadowsocksServerReader) -> io::R
         stream.readable().await?;
         let (buffer, limit) = reader.reserve();
         match stream.try_read_buf(&mut buffer.limit(limit)) {
-            Ok(0) if reader.at_boundary() => return Ok(false),
+            Ok(0) if reader.at_boundary() => {
+                // The other direction may stay open for long.
+                reader.release();
+                return Ok(false);
+            }
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(_) => return Ok(true),
             Err(e) if retry(&e) => reader.release(),
