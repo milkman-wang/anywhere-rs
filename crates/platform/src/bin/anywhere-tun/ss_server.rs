@@ -63,6 +63,8 @@ pub(super) fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> io::Result<Tcp
     let tcp = socket(address, Type::STREAM, mark)?;
     tcp.set_reuse_address(true)?;
     tcp.bind(&address.into())?;
+    #[cfg(target_os = "linux")]
+    fast_open(&tcp);
     tcp.listen(1024)?;
     TcpListener::from_std(tcp.into())
 }
@@ -300,6 +302,26 @@ pub(super) async fn serve_udp(
                 client.association.send(client.source, target, payload);
             }
         }
+    }
+}
+
+/// Accepts data in the SYN, which saves a round trip. The kernel may have this disabled.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "No safe API for this socket option")]
+fn fast_open(tcp: &Socket) {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+
+    let queue: libc::c_int = 256;
+    // SAFETY: The kernel only reads the integer during the call.
+    unsafe {
+        libc::setsockopt(
+            tcp.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN,
+            (&raw const queue).cast(),
+            size_of_val(&queue) as libc::socklen_t,
+        );
     }
 }
 
