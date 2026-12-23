@@ -9,14 +9,6 @@ use anywhere_engine::TunnelConfig;
 use anywhere_platform::TunnelProfile;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
-fn ipv6_mtu(interface: &str) -> Option<usize> {
-    fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{interface}/mtu"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
 #[derive(Clone, Default)]
 pub(super) struct Options {
     pub tun: Option<String>,
@@ -24,6 +16,7 @@ pub(super) struct Options {
     pub vnet: bool,
     pub writers: Option<usize>,
     pub fwmark: Option<u32>,
+    ipv6_mtu: Option<usize>,
     pub stats_file: Option<PathBuf>,
     stats_interval: Option<u32>,
     no_dns_intercept: bool,
@@ -82,6 +75,15 @@ impl Options {
                     .map_err(|_| invalid())?,
                 );
             }
+            "--ipv6-mtu" if self.ipv6_mtu.is_none() => {
+                self.ipv6_mtu = Some(
+                    value()?
+                        .to_str()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1280..=65535).contains(n))
+                        .ok_or_else(invalid)?,
+                );
+            }
             "--stats-file" if self.stats_file.is_none() => self.stats_file = Some(value()?.into()),
             "--stats-interval" if self.stats_interval.is_none() => {
                 self.stats_interval = Some(
@@ -95,7 +97,9 @@ impl Options {
             "--no-dns-intercept" if !self.no_dns_intercept => self.no_dns_intercept = true,
             "--check" if !self.check => self.check = true,
             "--vnet-hdr" | "--tun-writers" | "--tun" | "--fwmark" | "--stats-file"
-            | "--stats-interval" | "--no-dns-intercept" | "--check" => return Err(invalid()),
+            | "--stats-interval" | "--no-dns-intercept" | "--ipv6-mtu" | "--check" => {
+                return Err(invalid());
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -156,10 +160,7 @@ impl Options {
         config.stack.buffer_growth_budget = 32 * 1024 * 1024;
         config.stack.congestion_control = true;
         config.udp_buffer_budget = 16 * 1024 * 1024;
-        // A LAN can have a smaller IPv6 MTU than the interface, for example behind PPPoE.
-        if let Some(mtu) = self.tun.as_deref().and_then(ipv6_mtu) {
-            config.stack.ipv6_mtu = mtu;
-        }
+        config.stack.ipv6_mtu = self.ipv6_mtu.unwrap_or(1500);
         if self.no_dns_intercept {
             config.dns = None;
         }
@@ -271,13 +272,14 @@ mod tests {
         assert!(parse("--proxy anywhere.json --stats-file anywhere.json").is_err());
         for mark in ["0xff", "255", "0XFF"] {
             let files = parse(&format!(
-                "--direct --tun psw-tun --vnet-hdr --tun-writers 2 --fwmark {mark} --check"
+                "--direct --tun psw-tun --vnet-hdr --tun-writers 2 --ipv6-mtu 1492 --fwmark {mark} --check"
             ))
             .unwrap();
             assert_eq!(files.router.tun.as_deref(), Some("psw-tun"));
             assert!(files.router.vnet && files.router.writers == Some(2));
             assert_eq!(files.router.fwmark, Some(255));
             assert!(files.router.check);
+            assert_eq!(files.load().unwrap().1.stack.ipv6_mtu, 1492);
             assert_eq!(summary(&files.load().unwrap().0)["protocol"], "direct");
         }
         for args in [
@@ -288,6 +290,8 @@ mod tests {
             "--fwmark 0x100000000",
             "--fwmark 0x",
             "--stats-interval 1",
+            "--ipv6-mtu 1279",
+            "--ipv6-mtu 1500 --ipv6-mtu 1500",
             "--settings settings.json --stats-file settings.json",
             "--stats-file x --stats-interval 0",
             "--check --check",

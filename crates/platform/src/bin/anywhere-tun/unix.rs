@@ -41,6 +41,7 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
       --tun NAME                 Attach an existing persistent interface
       --vnet-hdr                 Use 10-byte virtio headers and TCP offload
       --tun-writers 0..4         Use separate writers (0 shares the reader task)
+      --ipv6-mtu BYTES           Largest IPv6 packet the LAN takes (default 1500)
       --fwmark VALUE             Mark outbound sockets (decimal or 0x hexadecimal)
       --no-dns-intercept         Disable TUN DNS interception and synthetic addresses
       --stats-file PATH          Replace the JSON snapshot periodically and on SIGUSR1
