@@ -30,7 +30,7 @@ struct Server {
     tasks: JoinSet<io::Result<()>>,
 }
 
-async fn within<T>(future: impl Future<Output = T>) -> T {
+pub(in super::super) async fn within<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(20), future).await.unwrap()
 }
 
@@ -77,7 +77,7 @@ fn client(ip: &str, port: u16, method: &str, password: &str) -> TunDevice {
     TunDevice::start_sockets(Dialer::system(), proxy(ip, port, method, password)).unwrap()
 }
 
-async fn open(device: &TunDevice, destination: Destination) -> TcpStream {
+pub(in super::super) async fn open(device: &TunDevice, destination: Destination) -> TcpStream {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (stream, accepted) = tokio::join!(
         TcpStream::connect(listener.local_addr().unwrap()),
@@ -89,7 +89,7 @@ async fn open(device: &TunDevice, destination: Destination) -> TcpStream {
 }
 
 /// Greets TCP clients, then echoes until they close their side. Echoes UDP packets.
-async fn echo() -> (u16, JoinSet<()>) {
+pub(in super::super) async fn echo() -> (u16, JoinSet<()>) {
     let tcp = bind_tcp("[::]:0".parse().unwrap(), None).unwrap();
     let address = tcp.local_addr().unwrap();
     let udp = socket(address, Type::DGRAM, None).unwrap();
@@ -117,7 +117,7 @@ async fn echo() -> (u16, JoinSet<()>) {
     (address.port(), tasks)
 }
 
-fn destinations(port: u16) -> [Destination; 3] {
+pub(in super::super) fn destinations(port: u16) -> [Destination; 3] {
     [
         Destination::Address(SocketAddr::new("127.0.0.1".parse().unwrap(), port)),
         Destination::Address(SocketAddr::new("::1".parse().unwrap(), port)),
@@ -125,7 +125,11 @@ fn destinations(port: u16) -> [Destination; 3] {
     ]
 }
 
-async fn exchange_tcp(device: &TunDevice, destination: Destination, len: usize) {
+pub(in super::super) async fn exchange_tcp(
+    device: &TunDevice,
+    destination: Destination,
+    len: usize,
+) {
     let mut stream = open(device, destination).await;
     let mut greeting = [0; 5];
     stream.read_exact(&mut greeting).await.unwrap();
@@ -139,7 +143,7 @@ async fn exchange_tcp(device: &TunDevice, destination: Destination, len: usize) 
     assert!(received == sent);
 }
 
-async fn exchange_udp(device: &TunDevice, destination: Destination) {
+pub(in super::super) async fn exchange_udp(device: &TunDevice, destination: Destination) {
     let replies = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let association = device

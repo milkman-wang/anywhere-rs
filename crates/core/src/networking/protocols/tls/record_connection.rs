@@ -20,9 +20,10 @@ pub(super) const CONTENT_HANDSHAKE: u8 = 0x16;
 pub(super) const CONTENT_APPLICATION_DATA: u8 = 0x17;
 pub(super) const RECORD_HEADER_LEN: usize = 5;
 pub(super) const MAX_RECORD_PLAINTEXT: usize = 16384;
+const MAX_POST_HANDSHAKE: usize = 128 * 1024;
 const MAX_RECORD_CIPHERTEXT: usize = MAX_RECORD_PLAINTEXT + 256;
-const HANDSHAKE_KEY_UPDATE: u8 = 0x18;
-const ALERT_CLOSE_NOTIFY: u8 = 0;
+pub(super) const HANDSHAKE_KEY_UPDATE: u8 = 0x18;
+pub(super) const ALERT_CLOSE_NOTIFY: u8 = 0;
 
 pub(super) fn record_error(failure: TlsRecordError) -> Error {
     AnywhereError::Tls(TlsError::Record(failure)).into()
@@ -50,7 +51,7 @@ impl Direction {
         })
     }
 
-    fn rekey(&mut self) -> Result<()> {
+    pub(super) fn rekey(&mut self) -> Result<()> {
         *self = Self::new(self.suite, next_traffic_secret(self.suite, &self.secret))?;
         Ok(())
     }
@@ -61,28 +62,33 @@ impl Direction {
         content_type: u8,
         output: &mut Vec<u8>,
     ) -> Result<()> {
-        let sealed_len = content.len() + 1 + TAG_LEN;
-        let header = [
-            CONTENT_APPLICATION_DATA,
-            0x03,
-            0x03,
-            (sealed_len >> 8) as u8,
-            sealed_len as u8,
-        ];
-        output.extend_from_slice(&header);
         let start = output.len();
+        output.extend_from_slice(&[0; RECORD_HEADER_LEN]);
         output.extend_from_slice(content);
-        output.push(content_type);
-        let mut tag = [0u8; TAG_LEN];
+        output.extend_from_slice(&[0; 1 + TAG_LEN]);
+        self.seal_record(&mut output[start..], content_type)
+    }
+
+    /// Completes a record around the content between its header and trailer.
+    pub(super) fn seal_record(&mut self, record: &mut [u8], content_type: u8) -> Result<()> {
+        let (header, sealed) = record.split_at_mut(RECORD_HEADER_LEN);
+        let sealed_len = sealed.len() as u16;
+        header[..3].copy_from_slice(&[CONTENT_APPLICATION_DATA, 0x03, 0x03]);
+        header[3..].copy_from_slice(&sealed_len.to_be_bytes());
+        let (plaintext, tag) = sealed
+            .split_last_chunk_mut::<TAG_LEN>()
+            .ok_or_else(|| record_error(TlsRecordError::EncryptionFailed))?;
+        if let Some(last) = plaintext.last_mut() {
+            *last = content_type;
+        }
         self.aead
             .seal_in_place(
                 &record_nonce(&self.iv, self.sequence),
-                &header,
-                &mut output[start..],
-                &mut tag,
+                header,
+                plaintext,
+                tag,
             )
             .map_err(|_| record_error(TlsRecordError::EncryptionFailed))?;
-        output.extend_from_slice(&tag);
         self.sequence += 1;
         Ok(())
     }
@@ -160,22 +166,36 @@ enum Suite {
     Tls12(Tls12CipherSuite),
 }
 
-struct Ingress {
+pub(super) struct Ingress {
     protection: Protection,
-    buffer: BytesMut,
+    pub(super) buffer: BytesMut,
     post_handshake: Vec<u8>,
-    closed: bool,
+    pub(super) closed: bool,
     failure: Option<Error>,
 }
 
-enum Progress {
+pub(super) enum Progress {
     Data(Bytes),
     NeedMore(usize),
     Closed,
 }
 
 impl Ingress {
-    fn process(&mut self, key_update_requested: &AtomicBool) -> Result<Progress> {
+    pub(super) fn tls13(direction: Direction, received: BytesMut) -> Self {
+        Self::new(Protection::Tls13(direction), received)
+    }
+
+    fn new(protection: Protection, buffer: BytesMut) -> Self {
+        Self {
+            protection,
+            buffer,
+            post_handshake: Vec::new(),
+            closed: false,
+            failure: None,
+        }
+    }
+
+    pub(super) fn process(&mut self, key_update_requested: &AtomicBool) -> Result<Progress> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
@@ -214,6 +234,11 @@ impl Ingress {
                 Some(CONTENT_HANDSHAKE) => {
                     self.post_handshake.extend_from_slice(&body);
                     self.handle_post_handshake(key_update_requested)?;
+                    if self.post_handshake.len() > MAX_POST_HANDSHAKE {
+                        return Err(record_error(TlsRecordError::Malformed {
+                            detail: "oversize handshake message".into(),
+                        }));
+                    }
                 }
                 Some(CONTENT_ALERT) => self.handle_alert(&body)?,
                 Some(other) => {
@@ -342,13 +367,7 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
             exporter_master_secret,
             send_turn: tokio::sync::Mutex::new(()),
             egress: Mutex::new(egress),
-            ingress: tokio::sync::Mutex::new(Ingress {
-                protection: ingress,
-                buffer: BytesMut::from(received),
-                post_handshake: Vec::new(),
-                closed: false,
-                failure: None,
-            }),
+            ingress: tokio::sync::Mutex::new(Ingress::new(ingress, BytesMut::from(received))),
             key_update_requested: AtomicBool::new(false),
         }
     }
@@ -520,13 +539,7 @@ mod tests {
     }
 
     fn ingress(wire: &[u8]) -> Ingress {
-        Ingress {
-            protection: Protection::Tls13(direction()),
-            buffer: BytesMut::from(wire),
-            post_handshake: Vec::new(),
-            closed: false,
-            failure: None,
-        }
+        Ingress::tls13(direction(), BytesMut::from(wire))
     }
 
     #[tokio::test]

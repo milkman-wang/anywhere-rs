@@ -5,6 +5,7 @@ pub mod ech;
 pub(crate) mod key_derivation;
 mod reality;
 mod record_connection;
+mod server;
 mod tls12_handshake;
 mod tls12_key_derivation;
 mod tls12_record;
@@ -16,3 +17,7 @@ pub use client::TlsClient;
 pub use key_derivation::Tls13CipherSuite;
 pub use reality::RealityClient;
 pub use record_connection::TlsRecordConnection;
+pub use server::{
+    TLS_PAYLOAD_LEN, TLS_RECORD_LEN, TlsServer, TlsServerHandshake, TlsServerReader,
+    TlsServerWriter,
+};

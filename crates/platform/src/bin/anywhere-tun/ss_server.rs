@@ -4,10 +4,12 @@ use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anywhere_core::networking::protocols::core::socks_address;
+use anywhere_core::networking::protocols::server::{StreamReader, StreamWriter};
 use anywhere_core::networking::protocols::shadowsocks::{
     ShadowsocksServer, ShadowsocksServerConfiguration, ShadowsocksServerReader,
     ShadowsocksServerWriter, ShadowsocksUdpSealer, ShadowsocksUdpServer,
@@ -23,9 +25,9 @@ use tokio::time::{sleep, timeout};
 use super::socks::destination;
 
 const HANDSHAKES: usize = 256;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 // Mobile clients often vanish without closing their connections.
-const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
+pub(super) const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
     .with_time(Duration::from_secs(60))
     .with_interval(Duration::from_secs(20))
     .with_retries(4);
@@ -83,7 +85,7 @@ pub(super) fn bind_udp(address: SocketAddr, mark: Option<u32>) -> io::Result<Udp
     UdpSocket::from_std(udp.into())
 }
 
-fn is_listener(bound: SocketAddr, target: &Destination) -> bool {
+pub(super) fn is_listener(bound: SocketAddr, target: &Destination) -> bool {
     let Destination::Address(target) = target else {
         return false;
     };
@@ -100,6 +102,29 @@ pub(super) async fn serve_tcp(
     ingress: SocketIngress,
 ) -> io::Result<()> {
     let bound = listener.local_addr()?;
+    serve(listener, move |stream| {
+        let (server, ingress) = (server.clone(), ingress.clone());
+        async move {
+            accept(stream, bound, &server, &ingress)
+                .await
+                .map(|()| None)
+        }
+    })
+    .await
+}
+
+/// What remains of a connection that carries more than one flow.
+pub(super) type Shared = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Limits the handshakes in progress, but not the sessions they return.
+pub(super) async fn serve<F>(
+    listener: TcpListener,
+    accept: impl Fn(TcpStream) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<Option<Shared>>> + Send + 'static,
+{
+    let mut sessions = JoinSet::new();
     let mut tasks = JoinSet::new();
     let mut order = VecDeque::<AbortHandle>::new();
     loop {
@@ -117,12 +142,14 @@ pub(super) async fn serve_tcp(
                         oldest.abort();
                     }
                 }
-                let (server, ingress) = (server.clone(), ingress.clone());
-                order.push_back(tasks.spawn(async move {
-                    let _ = accept(stream, bound, &server, &ingress).await;
-                }));
+                order.push_back(tasks.spawn(accept(stream)));
             }
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(Ok(Some(session))) = result {
+                    sessions.spawn(session);
+                }
+            }
+            Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
         }
     }
 }
@@ -142,10 +169,15 @@ async fn accept(
     let socket = SockRef::from(&stream);
     socket.set_linger(None)?;
     let _ = socket.set_tcp_keepalive(&KEEPALIVE);
-    ingress.shadowsocks(stream, target, reader, writer)
+    ingress.encrypted(
+        stream,
+        target,
+        StreamReader::Shadowsocks(reader),
+        StreamWriter::Shadowsocks(writer),
+    )
 }
 
-async fn read(stream: &TcpStream, buffer: &mut BytesMut) -> io::Result<()> {
+pub(super) async fn read(stream: &TcpStream, buffer: &mut BytesMut) -> io::Result<()> {
     loop {
         stream.readable().await?;
         match stream.try_read_buf(buffer) {
@@ -429,4 +461,4 @@ mod packet_info {
 
 #[cfg(test)]
 #[path = "ss_server_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -52,6 +52,21 @@ Accept Shadowsocks 2022 clients over TCP and UDP with `--ss-server FILE`. It com
 
 `users`, `tcp` and `udp` are optional. With users, a client's password is `server password:user password`, and the method must be an AES one. The other methods, `2022-blake3-aes-256-gcm` and `2022-blake3-chacha20-poly1305`, need 32-byte keys. The clocks of both sides may differ by 30 seconds at most. The file is read once at startup, and `--check` validates it.
 
+Accept Trojan, VLESS or AnyTLS clients over TLS 1.3 with `--server FILE`. It combines with the other listeners in the same way:
+
+```json
+{
+  "protocol": "vless",
+  "listen": "[::]:443",
+  "users": [{"name": "phone", "uuid": "<uuidgen>", "flow": "xtls-rprx-vision"}],
+  "certificate": "/etc/ssl/fullchain.crt",
+  "key": "/etc/ssl/private.key",
+  "alpn": ["h2", "http/1.1"]
+}
+```
+
+`protocol` is `trojan`, `vless` or `anytls`. Trojan and AnyTLS users have a `password` instead of `uuid` and `flow`. `name`, `flow` and `alpn` are optional, and a VLESS user with a flow must use it for TCP. All three carry UDP: VLESS as XUDP or plain packets, and AnyTLS as UDP over TCP. VLESS also accepts Mux.Cool. A renewed certificate is picked up within ten minutes, and other changes need a restart. A client with wrong credentials is disconnected. There is no fallback to a web server, no REALITY and no transport other than raw TCP.
+
 On Linux, `--tproxy PORT` binds transparent TCP and UDP sockets on `[::]` for both families. Specify `--tproxy 0.0.0.0:12345` for IPv4 only. Grant `CAP_NET_ADMIN` and allow binding privileged ports for UDP replies when required. The listener reads the original destination and sends replies from that address and port. Each flow retains its reply socket until it expires or closes.
 
 ```sh

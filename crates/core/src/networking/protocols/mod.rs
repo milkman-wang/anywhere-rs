@@ -7,6 +7,7 @@ pub mod hysteria;
 pub mod nowhere;
 pub mod quic;
 pub mod rfc;
+pub mod server;
 pub mod shadowsocks;
 pub mod socks5;
 pub mod tls;

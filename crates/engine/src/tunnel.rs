@@ -19,7 +19,7 @@ use tokio::task::{self, JoinHandle, JoinSet};
 use crate::journal::{FlowReport, now};
 use crate::output::Output;
 use crate::relay::{PRESSURE_LOG_INTERVAL, Relay, Throttle};
-use crate::socket::{Accepted, Destination, ReturnPath, SocketIngress};
+use crate::socket::{Accepted, Destination, Multiplexed, ReturnPath, SocketIngress};
 use crate::udp::{Datagram, Key, UdpPlane};
 use crate::{Origin, OutboundPacket, PacketReceiver, ThroughputTest, TunnelConfig, TunnelStats};
 
@@ -391,6 +391,7 @@ impl Drop for Run {
 enum Incoming {
     Tun(PendingConnection),
     Socket(Accepted),
+    Multiplexed(Multiplexed),
 }
 
 #[derive(Debug)]
@@ -404,15 +405,21 @@ pub(crate) struct Ingress {
 
 impl Ingress {
     pub(crate) fn accept_socket(&self, socket: Accepted) -> io::Result<()> {
-        self.tcp
-            .try_send(Incoming::Socket(socket))
-            .map_err(|error| {
-                self.relay.output.stats.failed.fetch_add(1, Relaxed);
-                match error {
-                    mpsc::error::TrySendError::Closed(_) => closed(),
-                    mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                }
-            })
+        self.accept_stream(Incoming::Socket(socket))
+    }
+
+    pub(crate) fn accept_multiplexed(&self, stream: Multiplexed) -> io::Result<()> {
+        self.accept_stream(Incoming::Multiplexed(stream))
+    }
+
+    fn accept_stream(&self, stream: Incoming) -> io::Result<()> {
+        self.tcp.try_send(stream).map_err(|error| {
+            self.relay.output.stats.failed.fetch_add(1, Relaxed);
+            match error {
+                mpsc::error::TrySendError::Closed(_) => closed(),
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+            }
+        })
     }
 
     pub(crate) fn datagram(
@@ -513,6 +520,9 @@ async fn dispatch(
                     },
                     Incoming::Socket(socket) => {
                         tcp.spawn(async move { relay.socket_tcp(socket).await; });
+                    }
+                    Incoming::Multiplexed(stream) => {
+                        tcp.spawn(async move { relay.multiplexed_tcp(stream).await; });
                     }
                 }
             }

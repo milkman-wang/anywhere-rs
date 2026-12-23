@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use crate::journal::{Meter, now};
 use crate::output::Output;
 use crate::sniff::{self, Detection};
-use crate::socket::{Accepted, Inbound};
+use crate::socket::{Accepted, Destination, Inbound, Multiplexed};
 use crate::throughput_test::{THROUGHPUT_TEST_HOST, ThroughputTest};
 use crate::{
     AddressLookup, Decision, Flow, FlowState, Origin, Protocol, Request, Route, Router,
@@ -815,20 +815,37 @@ impl Relay {
     }
 
     pub async fn socket_tcp(&self, socket: Accepted) {
+        let (flow, target) = self.requested(socket.source, &socket.destination, socket.origin);
         let _counted = Counted::new(&self.socket_connections);
+        self.forward_tcp(Inbound::Socket(socket), flow, target)
+            .await;
+    }
+
+    pub async fn multiplexed_tcp(&self, stream: Multiplexed) {
+        let (flow, target) = self.requested(stream.source, &stream.destination, stream.origin);
+        let _counted = Counted::new(&self.socket_connections);
+        self.forward_tcp(Inbound::Multiplexed(stream), flow, target)
+            .await;
+    }
+
+    fn requested(
+        &self,
+        source: SocketAddr,
+        destination: &Destination,
+        origin: crate::Origin,
+    ) -> (Flow, Target) {
         let flow = Flow {
             command: ProxyEndpointCommand::Tcp,
-            source: socket.source,
-            destination: socket.destination.address(),
+            source,
+            destination: destination.address(),
         };
         let mut target = self.socket_target(
             &self.config(),
             flow.destination,
-            socket.destination.domain().map(AsRef::as_ref),
+            destination.domain().map(AsRef::as_ref),
         );
-        target.origin = socket.origin;
-        self.forward_tcp(Inbound::Socket(socket), flow, target)
-            .await;
+        target.origin = origin;
+        (flow, target)
     }
 
     pub async fn tcp(&self, stream: TcpStream, target: Target) {
@@ -859,15 +876,12 @@ impl Relay {
     async fn tcp_inner(&self, stream: &Inbound, flow: Flow, target: Target, meter: &Meter<'_>) {
         let mut seed = Vec::new();
         // A CONNECT client waits for the dial result before sending its first payload.
-        let detection = if !matches!(stream, Inbound::Socket(Accepted { reply: Some(_), .. }))
-            && self.config().sniffing
-            && !target.domain
-            && !target.pinned
-        {
-            sniff::tcp(stream, &mut seed).await
-        } else {
-            Detection::new(Protocol::Tcp)
-        };
+        let detection =
+            if stream.sends_first() && self.config().sniffing && !target.domain && !target.pinned {
+                sniff::tcp(stream, &mut seed).await
+            } else {
+                Detection::new(Protocol::Tcp)
+            };
         if !stream.open() {
             return;
         }
@@ -976,9 +990,7 @@ impl Relay {
                 return;
             }
         };
-        if let Inbound::Socket(socket) = stream
-            && socket.reply.is_some()
-        {
+        if !matches!(stream, Inbound::Tun(_)) {
             let bound = match &remote {
                 Connection::Tcp(tcp) => tcp.stream().ok().and_then(|s| s.local_addr().ok()),
                 _ => None,
@@ -1041,7 +1053,7 @@ impl Relay {
                 let data = match remote.receive().await {
                     Ok(Some(data)) => data,
                     Ok(None) => {
-                        return stream.finish();
+                        return stream.finish().await;
                     }
                     Err(error) => {
                         self.report_failure(
@@ -1064,6 +1076,15 @@ impl Relay {
                             .downloaded
                             .fetch_add(data.len() as u64, Relaxed);
                         meter.download(data.len());
+                        continue;
+                    }
+                    Inbound::Multiplexed(stream) => {
+                        let len = data.len();
+                        if stream.write(data).await.is_err() {
+                            return false;
+                        }
+                        self.output.stats.downloaded.fetch_add(len as u64, Relaxed);
+                        meter.download(len);
                         continue;
                     }
                     Inbound::Tun(stream) => stream,
@@ -1093,11 +1114,25 @@ impl Relay {
             }
         };
         tokio::pin!(upload, download);
-        let first = tokio::select! {
-            ended = &mut upload => Some((true, ended)),
-            ended = &mut download => Some((false, ended)),
-            () = meter.expired() => None,
+        let mut closing = false;
+        let first = loop {
+            tokio::select! {
+                ended = &mut upload => break Some((true, ended)),
+                ended = &mut download => break Some((false, ended)),
+                () = meter.expired() => break None,
+                aborted = stream.ended(), if !closing => {
+                    if aborted {
+                        remote.reset_on_drop();
+                        break Some((true, false));
+                    }
+                    closing = true;
+                    meter.set_limit(DRAIN);
+                }
+            }
         };
+        if closing && first.is_none() {
+            remote.reset_on_drop();
+        }
         let clean = match first {
             None => {
                 stream.abort();
@@ -1113,8 +1148,9 @@ impl Relay {
                 } else {
                     TcpDirection::Download
                 };
-                if matches!(remote, Connection::Proxy(_))
-                    && (matches!(stream, Inbound::Tun(_)) || remote.direct_tcp(ended).is_none())
+                if !stream.half_closes()
+                    || matches!(remote, Connection::Proxy(_))
+                        && (matches!(stream, Inbound::Tun(_)) || remote.direct_tcp(ended).is_none())
                 {
                     meter.set_limit(Duration::from_secs(1));
                 }
@@ -1191,7 +1227,10 @@ impl Relay {
                     None => crate::copy::copy(source, destination, progress).await,
                     Some(sealed) => sealed.copy(direction, source, destination, progress).await,
                 }
-            } => result.is_ok() && crate::copy::finish(destination),
+            } => result.is_ok() && match direction {
+                TcpDirection::Upload => crate::copy::finish(destination),
+                TcpDirection::Download => local.finish().await,
+            },
         }
     }
 
@@ -1255,7 +1294,19 @@ pub(crate) enum Connection {
     Proxy(AnyProxyConnection),
 }
 
+/// How long a closed stream may keep trying to deliver its remaining upload.
+const DRAIN: Duration = Duration::from_secs(30);
+
 impl Connection {
+    /// The peer must not take an incomplete upload for a complete one.
+    fn reset_on_drop(&self) {
+        if let Some(tcp) = self.direct_tcp(TcpDirection::Upload)
+            && let Ok(stream) = tcp.stream()
+        {
+            let _ = socket2::SockRef::from(&*stream).set_linger(Some(Duration::ZERO));
+        }
+    }
+
     fn direct_tcp(&self, direction: TcpDirection) -> Option<&TcpTransport> {
         match self {
             Self::Tcp(socket) => Some(socket),

@@ -12,6 +12,8 @@ mod router;
 mod socks;
 #[path = "ss_server.rs"]
 mod ss_server;
+#[path = "tls_server.rs"]
+mod tls_server;
 #[cfg(target_os = "linux")]
 #[path = "tproxy.rs"]
 mod tproxy;
@@ -42,6 +44,8 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
     --socks-auth USER:PASS        Require username/password authentication
     --ss-server FILE              Shadowsocks 2022 TCP/UDP server, configured in JSON:
                                   listen, method, password, users, tcp, udp
+    --server FILE                 Trojan, VLESS or AnyTLS server over TLS 1.3, configured in JSON:
+                                  protocol, listen, users, certificate, key, alpn
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
     --rules reads ordered JSON rules with their outbounds, geosite and geoip (see README).
     Configure routes and exclude outbound sockets before starting.
@@ -66,6 +70,7 @@ struct Files {
     socks: Option<SocketAddr>,
     auth: Option<Arc<socks::Credentials>>,
     ss_server: Option<PathBuf>,
+    server: Option<PathBuf>,
     stdin_tun: bool,
     proxy: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -89,7 +94,8 @@ impl Files {
         if self.router.tun.is_some() || self.router.tproxy.is_some() {
             return self.router.tun.is_some() || self.stdin_tun;
         }
-        self.stdin_tun || (self.socks.is_none() && self.ss_server.is_none())
+        self.stdin_tun
+            || (self.socks.is_none() && self.ss_server.is_none() && self.server.is_none())
     }
 
     fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Option<Self>> {
@@ -128,6 +134,7 @@ impl Files {
                 #[cfg(any(target_os = "linux", test))]
                 Some(option) if files.router.parse(option, &mut args)? => continue,
                 Some("--ss-server") => &mut files.ss_server,
+                Some("--server") => &mut files.server,
                 Some("--proxy") => &mut files.proxy,
                 Some("--settings") => &mut files.settings,
                 Some("--network") => &mut files.network,
@@ -153,6 +160,13 @@ impl Files {
 
     fn load_ss_server(&self) -> io::Result<Option<ss_server::Loaded>> {
         self.ss_server.as_deref().map(ss_server::load).transpose()
+    }
+
+    fn load_server(&self) -> io::Result<Option<tls_server::Server>> {
+        self.server
+            .as_deref()
+            .map(tls_server::Server::load)
+            .transpose()
     }
 
     fn load(&self) -> io::Result<(TunnelProfile, TunnelConfig)> {
@@ -208,6 +222,7 @@ pub(super) fn main() -> io::Result<()> {
     if files.router.check {
         let (profile, _) = files.load()?;
         files.load_ss_server()?;
+        files.load_server()?;
         println!("{}", router::summary(&profile));
         return Ok(());
     }
@@ -237,6 +252,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     let mut network = signal(SignalKind::user_defined2())?;
     let (mut profile, config) = files.load()?;
     let ss_server = files.load_ss_server()?;
+    let server = files.load_server()?;
     #[cfg(target_os = "linux")]
     let platform = linux::RouterPlatform::new(files.router.fwmark)?;
     #[cfg(not(target_os = "linux"))]
@@ -275,11 +291,25 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
             files.auth.clone(),
         ));
     }
+    #[cfg(target_os = "linux")]
+    let mark = files.router.fwmark;
+    #[cfg(not(target_os = "linux"))]
+    let mark = None;
+    if let Some(server) = server {
+        let address = server.listen();
+        let tcp = ss_server::bind_tcp(address, mark).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Cannot bind the server on {address}: {e}"),
+            )
+        })?;
+        listeners.spawn(tls_server::serve(
+            tcp,
+            server,
+            device.sockets().with_origin(Origin::Server),
+        ));
+    }
     if let Some((config, server)) = ss_server {
-        #[cfg(target_os = "linux")]
-        let mark = files.router.fwmark;
-        #[cfg(not(target_os = "linux"))]
-        let mark = None;
         let address = config.listen;
         let failed = |e: io::Error| {
             io::Error::new(

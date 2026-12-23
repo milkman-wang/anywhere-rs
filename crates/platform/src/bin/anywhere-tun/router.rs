@@ -134,6 +134,7 @@ impl Options {
                 &files.routing,
                 &files.rules,
                 &files.ss_server,
+                &files.server,
             ]
             .into_iter()
             .flatten()

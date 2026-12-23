@@ -4,7 +4,7 @@ mod connection;
 pub mod encryption;
 pub mod grpc;
 pub mod http_upgrade;
-mod vision;
+pub(super) mod vision;
 pub mod vision_udp;
 pub mod websocket;
 pub mod xhttp;

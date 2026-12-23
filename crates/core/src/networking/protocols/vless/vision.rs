@@ -1,4 +1,4 @@
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::Mutex as AsyncMutex;
@@ -125,6 +125,8 @@ fn complete_application_records(mut data: &[u8]) -> bool {
 struct Writer {
     id: Option<Uuid>,
     phase: Phase,
+    /// Servers write the responses.
+    server: bool,
 }
 
 impl Writer {
@@ -132,7 +134,7 @@ impl Writer {
         if self.phase != Phase::Padded {
             return data;
         }
-        traffic.observe(&data, false);
+        traffic.observe(&data, self.server);
         let command = traffic.command(&data);
         let mut result = BytesMut::with_capacity(data.len() + 256);
         if let Some(id) = self.id.take() {
@@ -203,7 +205,8 @@ impl Reader {
         while let Some(&[command, hi, lo, ph, pl]) = self.buffer.first_chunk::<5>() {
             let len = usize::from(u16::from_be_bytes([hi, lo]));
             let padding = usize::from(u16::from_be_bytes([ph, pl]));
-            if command > DIRECT || len + padding > 8192 {
+            // sing-box pads full blocks beyond 8192 bytes.
+            if command > DIRECT {
                 return Err(error(ProxyError::ProtocolViolation {
                     detail: "invalid Vision block".into(),
                 }));
@@ -236,6 +239,63 @@ impl Reader {
     }
 }
 
+/// Both directions of an accepted stream observe the same TLS handshake.
+pub(in crate::networking::protocols) fn server(id: Uuid) -> (VisionReader, VisionWriter) {
+    let traffic = Arc::new(Mutex::new(Traffic::default()));
+    let reader = Reader {
+        id: Some(id),
+        phase: Phase::Padded,
+        buffer: Bytes::new(),
+    };
+    let writer = Writer {
+        id: Some(id),
+        phase: Phase::Padded,
+        server: true,
+    };
+    (
+        VisionReader(reader, traffic.clone()),
+        VisionWriter(writer, traffic),
+    )
+}
+
+pub(in crate::networking::protocols) struct VisionReader(Reader, Arc<Mutex<Traffic>>);
+
+impl VisionReader {
+    pub fn decode(&mut self, chunk: Bytes) -> Result<Bytes> {
+        let data = self.0.decode(chunk)?;
+        if !data.is_empty() {
+            let mut traffic = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            traffic.observe(&data, false);
+        }
+        Ok(data)
+    }
+
+    pub fn direct(&self) -> bool {
+        self.0.phase == Phase::Direct
+    }
+
+    pub fn at_boundary(&self) -> bool {
+        self.0.buffer.is_empty()
+    }
+}
+
+pub(in crate::networking::protocols) struct VisionWriter(Writer, Arc<Mutex<Traffic>>);
+
+impl VisionWriter {
+    pub fn encode(&mut self, data: Bytes) -> Bytes {
+        let mut traffic = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.encode(data, &mut traffic)
+    }
+
+    pub fn padded(&self) -> bool {
+        self.0.phase == Phase::Padded
+    }
+
+    pub fn direct(&self) -> bool {
+        self.0.phase == Phase::Direct
+    }
+}
+
 pub(super) struct Vision {
     inner: VlessConnection<AnyByteTransport>,
     traffic: Mutex<Traffic>,
@@ -260,6 +320,7 @@ impl Vision {
             writer: AsyncMutex::new(Writer {
                 id: Some(id),
                 phase: Phase::Padded,
+                server: false,
             }),
         };
         let len = initial.len();
@@ -339,6 +400,21 @@ impl ProxyConnection for Vision {
 mod tests {
     use super::*;
 
+    #[test]
+    fn full_blocks_can_carry_padding() {
+        let mut block = vec![CONTINUE];
+        block.extend(8171_u16.to_be_bytes());
+        block.extend(255_u16.to_be_bytes());
+        block.resize(5 + 8171 + 255, 7);
+        let mut reader = Reader {
+            id: None,
+            phase: Phase::Padded,
+            buffer: Bytes::new(),
+        };
+        let output = reader.decode(block.into()).unwrap();
+        assert_eq!(output, vec![7; 8171]);
+    }
+
     #[tokio::test]
     async fn only_direct_directions_expose_the_socket() {
         use socket2::{Domain, Socket, Type};
@@ -359,6 +435,7 @@ mod tests {
             writer: AsyncMutex::new(Writer {
                 id: None,
                 phase: Phase::Padded,
+                server: false,
             }),
         };
         assert!(vision.direct_tcp(TcpDirection::Upload).is_none());

@@ -2,14 +2,13 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use anywhere_core::networking::protocols::shadowsocks::{
-    ShadowsocksServerReader, ShadowsocksServerWriter,
-};
+use anywhere_core::networking::protocols::server::{StreamReader, StreamWriter};
+use bytes::Bytes;
 use tokio::io::Interest;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::Origin;
 use crate::sealed::Sealed;
@@ -72,13 +71,13 @@ impl SocketIngress {
         self.accept(stream, destination, reply, None)
     }
 
-    /// Relays a stream whose Shadowsocks request has been read.
-    pub fn shadowsocks(
+    /// Relays an encrypted stream whose request has been read.
+    pub fn encrypted(
         &self,
         stream: TcpStream,
         destination: Destination,
-        reader: ShadowsocksServerReader,
-        writer: ShadowsocksServerWriter,
+        reader: StreamReader,
+        writer: StreamWriter,
     ) -> io::Result<()> {
         let sealed = Box::new(Sealed::new(reader, writer));
         self.accept(stream, destination, None, Some(sealed))
@@ -94,12 +93,7 @@ impl SocketIngress {
         let mut source = stream.peer_addr()?;
         source.set_ip(source.ip().to_canonical());
         stream.set_nodelay(true)?;
-        let ingress = self
-            .ingress
-            .borrow()
-            .clone()
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        ingress.accept_socket(Accepted {
+        self.current()?.accept_socket(Accepted {
             stream,
             source,
             destination,
@@ -107,6 +101,35 @@ impl SocketIngress {
             origin: self.origin,
             sealed,
         })
+    }
+
+    fn current(&self) -> io::Result<Arc<Ingress>> {
+        let ingress = self.ingress.borrow().clone();
+        ingress.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// Relays one stream of a multiplexed connection.
+    pub fn multiplexed(
+        &self,
+        id: u32,
+        source: SocketAddr,
+        destination: Destination,
+        output: mpsc::Sender<(u32, StreamEvent)>,
+    ) -> io::Result<StreamInput> {
+        let (end, ended) = watch::channel(());
+        let (sender, input) = mpsc::channel(BACKLOG);
+        self.current()?.accept_multiplexed(Multiplexed {
+            id,
+            source,
+            destination,
+            origin: self.origin,
+            input: Mutex::new(input),
+            output,
+            ended,
+            closed: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        })?;
+        Ok(StreamInput { sender, end })
     }
 
     /// The factory runs once per admitted flow. Its socket and optional reply prefix
@@ -151,9 +174,27 @@ pub trait ReplyEncoder: Send + Sync {
     fn try_send(&self, packet: &[u8]) -> io::Result<()>;
 }
 
+pub type EncodePacket = dyn Fn(&[u8]) -> io::Result<Bytes> + Send + Sync;
+
 pub enum Reply {
     Prefixed(Arc<UdpSocket>, Vec<u8>),
     Encoded(Box<dyn ReplyEncoder>),
+    /// Replies join a stream connection as `StreamEvent::Packet`.
+    Stream {
+        id: u32,
+        output: mpsc::Sender<(u32, StreamEvent)>,
+        encode: Box<EncodePacket>,
+    },
+}
+
+/// What a flow sends to a connection it shares with other flows.
+#[derive(Debug)]
+pub enum StreamEvent {
+    Opened(io::Result<()>),
+    Data(Bytes),
+    /// Already encoded by the reply factory.
+    Packet(Bytes),
+    Finished,
 }
 
 impl std::fmt::Debug for Reply {
@@ -186,6 +227,10 @@ impl Reply {
                     .async_io(Interest::WRITABLE, || encoder.try_send(packet))
                     .await?;
             }
+            Self::Stream { id, output, encode } => output
+                .send((*id, StreamEvent::Packet(encode(payload)?)))
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?,
         }
         Ok(())
     }
@@ -227,18 +272,122 @@ impl Accepted {
             None => crate::copy::write(&self.stream, data).await,
         }
     }
+
+    pub async fn finish(&self) -> bool {
+        if let Some(sealed) = &self.sealed {
+            // The payload is complete, even if the client has left and closed the socket.
+            let _ = sealed.finish(&self.stream).await;
+            crate::copy::finish(&self.stream);
+            return true;
+        }
+        crate::copy::finish(&self.stream)
+    }
+}
+
+/// Records of up to 16 KiB per stream. One slow stream holds up its connection, as in
+/// other implementations, because the protocols have no flow control.
+const BACKLOG: usize = 16;
+
+/// The upload of one stream. Dropping it closes the stream in both directions.
+#[derive(Debug)]
+pub struct StreamInput {
+    sender: mpsc::Sender<Bytes>,
+    end: watch::Sender<()>,
+}
+
+impl StreamInput {
+    /// Fails when the stream has ended.
+    pub async fn send(&self, data: Bytes) -> io::Result<()> {
+        self.sender
+            .send(data)
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    /// Resets the connection instead of delivering an incomplete upload as a complete one.
+    pub fn abort(self) {
+        let _ = self.end.send(());
+    }
+}
+
+pub(crate) struct Multiplexed {
+    id: u32,
+    pub source: SocketAddr,
+    pub destination: Destination,
+    pub origin: Origin,
+    input: Mutex<mpsc::Receiver<Bytes>>,
+    output: mpsc::Sender<(u32, StreamEvent)>,
+    ended: watch::Receiver<()>,
+    closed: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl Multiplexed {
+    async fn send(&self, event: StreamEvent) -> io::Result<()> {
+        self.output
+            .send((self.id, event))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// These protocols close both directions at once, so nobody reads after the upload ends.
+    pub async fn write(&self, data: Bytes) -> io::Result<()> {
+        if self.closed.load(Relaxed) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.send(StreamEvent::Data(data)).await
+    }
+}
+
+impl Drop for Multiplexed {
+    fn drop(&mut self) {
+        if self.finished.load(Relaxed) {
+            return;
+        }
+        let event = (self.id, StreamEvent::Finished);
+        if let Err(mpsc::error::TrySendError::Full(event)) = self.output.try_send(event)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let output = self.output.clone();
+            runtime.spawn(async move { output.send(event).await });
+        }
+    }
 }
 
 pub(crate) enum Inbound {
     Tun(Arc<anywhere_ip::TcpStream>),
     Socket(Accepted),
+    Multiplexed(Multiplexed),
 }
 
 impl Inbound {
     pub fn open(&self) -> bool {
         match self {
             Self::Tun(stream) => stream.is_open(),
-            Self::Socket(_) => true,
+            Self::Socket(_) | Self::Multiplexed(_) => true,
+        }
+    }
+
+    /// Whether the client sends data before it learns the result of the connection.
+    pub fn sends_first(&self) -> bool {
+        !matches!(self, Self::Socket(Accepted { reply: Some(_), .. }))
+    }
+
+    /// Whether one direction can continue after the other has ended.
+    pub fn half_closes(&self) -> bool {
+        !matches!(self, Self::Multiplexed(_))
+    }
+
+    /// Waits for the end of a multiplexed stream, which a blocked upload cannot notice.
+    /// Returns whether it was aborted.
+    pub async fn ended(&self) -> bool {
+        match self {
+            Self::Multiplexed(stream) => stream.ended.clone().changed().await.is_ok(),
+            _ => std::future::pending().await,
         }
     }
 
@@ -248,32 +397,41 @@ impl Inbound {
         }
     }
 
-    pub fn finish(&self) -> bool {
+    pub async fn finish(&self) -> bool {
         match self {
             Self::Tun(stream) => {
                 stream.shutdown_write();
                 true
             }
-            Self::Socket(s) => crate::copy::finish(&s.stream),
+            Self::Socket(socket) => socket.finish().await,
+            Self::Multiplexed(stream) => {
+                stream.finished.store(true, Relaxed);
+                // The connection may have ended first, and all its flows with it.
+                let _ = stream.send(StreamEvent::Finished).await;
+                true
+            }
         }
     }
 
     pub async fn respond(&self, result: io::Result<SocketAddr>) -> bool {
-        if let Self::Socket(Accepted {
-            stream,
-            reply: Some(reply),
-            ..
-        }) = self
-        {
-            return crate::copy::write(stream, &reply(result)).await.is_ok();
+        match self {
+            Self::Socket(Accepted {
+                stream,
+                reply: Some(reply),
+                ..
+            }) => crate::copy::write(stream, &reply(result)).await.is_ok(),
+            Self::Multiplexed(stream) => {
+                let result = result.map(drop);
+                stream.send(StreamEvent::Opened(result)).await.is_ok()
+            }
+            _ => true,
         }
-        true
     }
 
     pub async fn deny(&self) {
         match self {
             Self::Tun(stream) => stream.abandon(),
-            Self::Socket(_) => {
+            Self::Socket(_) | Self::Multiplexed(_) => {
                 self.respond(Err(io::ErrorKind::PermissionDenied.into()))
                     .await;
             }
@@ -283,6 +441,11 @@ impl Inbound {
     pub async fn receive(&self, buffer: &mut bytes::BytesMut) -> Result<Option<bytes::Bytes>, ()> {
         match self {
             Self::Tun(stream) => stream.receive_bytes().await.map_err(|_| ()),
+            Self::Multiplexed(stream) => {
+                let data = stream.input.lock().await.recv().await;
+                stream.closed.store(data.is_none(), Relaxed);
+                Ok(data)
+            }
             Self::Socket(Accepted {
                 stream,
                 sealed: Some(sealed),
