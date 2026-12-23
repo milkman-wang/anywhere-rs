@@ -9,6 +9,14 @@ use anywhere_engine::TunnelConfig;
 use anywhere_platform::TunnelProfile;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
+fn ipv6_mtu(interface: &str) -> Option<usize> {
+    fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{interface}/mtu"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Options {
     pub tun: Option<String>,
@@ -148,6 +156,10 @@ impl Options {
         config.stack.buffer_growth_budget = 32 * 1024 * 1024;
         config.stack.congestion_control = true;
         config.udp_buffer_budget = 16 * 1024 * 1024;
+        // A LAN can have a smaller IPv6 MTU than the interface, for example behind PPPoE.
+        if let Some(mtu) = self.tun.as_deref().and_then(ipv6_mtu) {
+            config.ipv6_mtu = mtu;
+        }
         if self.no_dns_intercept {
             config.dns = None;
         }

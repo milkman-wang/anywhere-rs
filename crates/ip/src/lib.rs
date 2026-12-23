@@ -5,6 +5,7 @@ mod decode;
 mod error;
 mod handler;
 mod packet;
+mod reassembly;
 mod stack;
 mod tcp;
 mod udp;

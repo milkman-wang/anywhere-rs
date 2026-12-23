@@ -16,6 +16,7 @@ use crate::{
     decode::{Decoded, InboundBatch, InboundSegment, decode},
     handler::{Handler, Verdict},
     packet::OutboundPacket,
+    reassembly::{Fragment, Reassembler},
     tcp::{
         Connection, ConnectionKey, ConnectionMap, Fields, Growth, PacketTemplate,
         PendingConnection, before,
@@ -40,6 +41,7 @@ pub(crate) struct Shared {
     admission: Mutex<Admission>,
     shards: [Mutex<ConnectionMap<Arc<Connection>>>; SHARD_COUNT],
     initial_sequence: AtomicU32,
+    reassembler: Mutex<Reassembler>,
     timer: Mutex<Timer>,
     alarm: Alarm,
 }
@@ -115,6 +117,7 @@ impl Stack {
                 admission: Mutex::default(),
                 shards: Default::default(),
                 initial_sequence: AtomicU32::new(RandomState::new().build_hasher().finish() as u32),
+                reassembler: Mutex::default(),
                 timer: Mutex::default(),
                 alarm: Alarm::new(),
             }),
@@ -131,7 +134,17 @@ impl Stack {
                 .deliver_group(slice::from_ref(&segment), generation),
             Decoded::Datagram(datagram) => self.shared.handler.datagrams(vec![datagram]),
             Decoded::Reply(reply) => self.shared.handler.output(vec![reply]),
+            Decoded::Fragment(fragment) => self.input_fragment(&fragment),
             Decoded::Dropped => {}
+        }
+    }
+
+    fn input_fragment(&self, fragment: &Fragment<'_>) {
+        let now = self.shared.clock.elapsed();
+        let packet = lock(&self.shared.reassembler).insert(fragment, now);
+        // Whole packets carry no fragment header, so this does not nest further.
+        if let Some(packet) = packet {
+            self.input(&packet);
         }
     }
 
@@ -154,10 +167,17 @@ impl Stack {
         }));
     }
 
-    fn input_decoded<'a>(&self, mut packets: impl Iterator<Item = Decoded<'a>>) {
+    fn input_decoded<'a>(&self, packets: impl Iterator<Item = Decoded<'a>>) {
         let Some(generation) = self.shared.live_generation() else {
             return;
         };
+        let mut packets = packets.filter(|packet| {
+            if let Decoded::Fragment(fragment) = packet {
+                self.input_fragment(fragment);
+                return false;
+            }
+            true
+        });
         // Keep up to 32 TCP packets on the stack. Dispatch flows in first-seen order
         // and preserve packet order within each flow. Use general grouping for other batches.
         let mut tcp = arrayvec::ArrayVec::<InboundSegment<'_>, INPUT_BATCH_LIMIT>::new();

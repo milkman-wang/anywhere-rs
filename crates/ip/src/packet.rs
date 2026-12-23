@@ -1,10 +1,20 @@
 use bytes::Bytes;
 
-use crate::tcp::SendQueue;
+use crate::{
+    tcp::SendQueue,
+    wire::{
+        ipv6::{self, FRAGMENT, FRAGMENT_HEADER_LEN},
+        write_u16,
+    },
+};
 use std::{
     fmt,
+    hash::{BuildHasher, Hasher, RandomState},
     ops::Deref,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 #[derive(Clone)]
@@ -66,6 +76,38 @@ impl OutboundPacket {
             }
             Storage::Packet { .. } => None,
         }
+    }
+
+    /// Splits an IPv6 packet that exceeds the MTU, which routers do not do. Returns `None` when it
+    /// can be sent as it is. IPv4 packets do not need this: they permit fragmentation on the path.
+    pub fn ipv6_fragments(&self, mtu: usize) -> Option<Vec<Self>> {
+        let Storage::Packet { len, .. } = &self.0 else {
+            return None;
+        };
+        if *len <= mtu.max(ipv6::MINIMUM_MTU) || !self.is_ipv6() {
+            return None;
+        }
+        static NEXT: LazyLock<AtomicU32> =
+            LazyLock::new(|| AtomicU32::new(RandomState::new().build_hasher().finish() as u32));
+        let identification = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (header, payload) = self.as_bytes().split_at(ipv6::HEADER_LEN);
+        let room = mtu.max(ipv6::MINIMUM_MTU) - ipv6::HEADER_LEN - FRAGMENT_HEADER_LEN;
+        let step = room & !7;
+        let count = payload.len().div_ceil(step);
+        let fragments = payload.chunks(step).enumerate().map(|(index, chunk)| {
+            let start = ipv6::HEADER_LEN + FRAGMENT_HEADER_LEN;
+            Self::build(start + chunk.len(), |packet| {
+                packet[..ipv6::HEADER_LEN].copy_from_slice(header);
+                write_u16(packet, 4, (FRAGMENT_HEADER_LEN + chunk.len()) as u16);
+                packet[6] = FRAGMENT;
+                packet[ipv6::HEADER_LEN] = header[6];
+                let more = u16::from(index + 1 < count);
+                write_u16(packet, ipv6::HEADER_LEN + 2, (index * step) as u16 | more);
+                packet[ipv6::HEADER_LEN + 4..start].copy_from_slice(&identification.to_be_bytes());
+                packet[start..].copy_from_slice(chunk);
+            })
+        });
+        Some(fragments.collect())
     }
 
     pub fn packet_count(&self) -> usize {

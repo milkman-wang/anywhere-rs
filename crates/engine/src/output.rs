@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use anywhere_core::networking::transport::{ConnectionMetrics, TrafficLedger};
@@ -76,6 +76,7 @@ pub(crate) struct Channel {
     pub tcp_offload: bool,
     lanes: Vec<Lane>,
     direct: Direct,
+    ipv6_mtu: AtomicUsize,
     pub stats: Counters,
     pub journal: Journal,
     pub metrics: ConnectionMetrics,
@@ -105,6 +106,7 @@ impl Output {
                     })
                     .collect(),
                 direct: Direct::default(),
+                ipv6_mtu: AtomicUsize::new(usize::MAX),
                 stats: Counters::default(),
                 journal: Journal::default(),
                 metrics: ConnectionMetrics::default(),
@@ -166,7 +168,26 @@ impl Output {
         }
     }
 
-    pub fn push(&self, packets: Vec<OutboundPacket>) {
+    pub fn set_ipv6_mtu(&self, mtu: usize) {
+        self.ipv6_mtu.store(mtu, Relaxed);
+    }
+
+    fn fragments(&self, packet: &OutboundPacket) -> Option<Vec<OutboundPacket>> {
+        packet.ipv6_fragments(self.ipv6_mtu.load(Relaxed))
+    }
+
+    pub fn push(&self, mut packets: Vec<OutboundPacket>) {
+        let mut index = 0;
+        while index < packets.len() {
+            match self.fragments(&packets[index]) {
+                Some(fragments) => {
+                    let count = fragments.len();
+                    packets.splice(index..=index, fragments);
+                    index += count;
+                }
+                None => index += 1,
+            }
+        }
         self.push_to(0, packets);
     }
 
@@ -262,6 +283,18 @@ impl Output {
     }
 
     pub async fn send(&self, packet: OutboundPacket) -> bool {
+        let Some(fragments) = self.fragments(&packet) else {
+            return self.send_whole(packet).await;
+        };
+        for fragment in fragments {
+            if !self.send_whole(fragment).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn send_whole(&self, packet: OutboundPacket) -> bool {
         let lane = self.lane(0);
         loop {
             let space = lane.space.notified();

@@ -7,7 +7,8 @@ pub(crate) const MINIMUM_MTU: usize = 1280;
 
 const HOP_BY_HOP: u8 = 0;
 const ROUTING: u8 = 43;
-const FRAGMENT: u8 = 44;
+pub(crate) const FRAGMENT: u8 = 44;
+pub(crate) const FRAGMENT_HEADER_LEN: usize = 8;
 const DESTINATION_OPTIONS: u8 = 60;
 
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +26,13 @@ pub(crate) enum PayloadLocation {
         next_header: u8,
         offset: usize,
         next_header_field_offset: usize,
+    },
+    Fragment {
+        next_header: u8,
+        identification: u32,
+        fragment_offset: usize,
+        more: bool,
+        offset: usize,
     },
     Dropped,
     ParameterProblem {
@@ -143,7 +151,7 @@ impl Ipv6Header {
                     offset = end;
                 }
                 FRAGMENT => {
-                    if packet.len() - offset < 8 {
+                    if packet.len() - offset < FRAGMENT_HEADER_LEN {
                         return PayloadLocation::Dropped;
                     }
                     let fragment_field = read_u16(packet, offset + 2);
@@ -154,11 +162,18 @@ impl Ipv6Header {
                         };
                     }
                     if fragment_field & 0xFFF9 != 0 {
-                        return PayloadLocation::Dropped;
+                        return PayloadLocation::Fragment {
+                            next_header: packet[offset],
+                            identification: u32::from(read_u16(packet, offset + 4)) << 16
+                                | u32::from(read_u16(packet, offset + 6)),
+                            fragment_offset: usize::from(fragment_field & 0xFFF8),
+                            more: fragment_field & 1 != 0,
+                            offset: offset + FRAGMENT_HEADER_LEN,
+                        };
                     }
                     next_header = packet[offset];
                     next_header_field_offset = offset;
-                    offset += 8;
+                    offset += FRAGMENT_HEADER_LEN;
                 }
                 _ => {
                     return PayloadLocation::Found {

@@ -103,7 +103,10 @@ local host on the other side of the TUN device.
 - ICMP and ICMPv6 echo requests are answered by the stack itself.
 - An IPv4 packet carrying any other protocol is answered with ICMP protocol unreachable; an IPv6
   packet with an unknown next header is answered with ICMPv6 parameter problem.
-- IPv4 packets with options or fragments, and packets from or to unspecified, broadcast, multicast or
+- Fragments are joined before anything else sees them. Pieces wait up to 30 seconds and take up to
+  1 MiB in total. A packet with overlapping pieces is dropped.
+- `OutboundPacket::ipv6_fragments(mtu)` splits an IPv6 packet that exceeds the MTU of the interface.
+- IPv4 packets with options, and packets from or to unspecified, broadcast, multicast or
   loopback addresses, are dropped.
 
 ## Timers

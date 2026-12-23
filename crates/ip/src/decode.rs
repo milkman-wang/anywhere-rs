@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::{
     packet::OutboundPacket,
+    reassembly::{Fragment, Key},
     tcp::{ConnectionKey, ConnectionMap},
     udp::InboundDatagram,
     wire::{
@@ -28,6 +29,7 @@ pub(crate) struct InboundSegment<'a> {
 pub(crate) enum Decoded<'a> {
     Segment(InboundSegment<'a>),
     Datagram(InboundDatagram),
+    Fragment(Fragment<'a>),
     Reply(OutboundPacket),
     Dropped,
 }
@@ -44,17 +46,27 @@ fn decode_v4(packet: &[u8]) -> Decoded<'_> {
     let Some(header) = Ipv4Header::parse(packet) else {
         return Decoded::Dropped;
     };
-    if header.has_options()
-        || header.is_fragment()
-        || !is_routable(header.source)
-        || !is_routable(header.destination)
-    {
+    if header.has_options() || !is_routable(header.source) || !is_routable(header.destination) {
         return Decoded::Dropped;
     }
     let datagram = &packet[..header.total_len];
     let payload = &datagram[ipv4::HEADER_LEN..];
     let source = IpAddr::V4(header.source);
     let destination = IpAddr::V4(header.destination);
+    if header.is_fragment() {
+        return Decoded::Fragment(Fragment {
+            key: Key {
+                source,
+                destination,
+                identification: header.identification.into(),
+                protocol: header.protocol,
+            },
+            next_header: header.protocol,
+            offset: usize::from(header.fragment_field & 0x1FFF) * 8,
+            more: header.fragment_field & 0x2000 != 0,
+            payload,
+        });
+    }
     match header.protocol {
         protocol::TCP => segment(payload, source, destination),
         protocol::UDP => self::datagram(datagram, ipv4::HEADER_LEN, source, destination),
@@ -95,6 +107,24 @@ fn decode_v6(packet: &[u8]) -> Decoded<'_> {
     };
     match header.locate_payload(datagram) {
         PayloadLocation::Dropped => Decoded::Dropped,
+        PayloadLocation::Fragment {
+            next_header,
+            identification,
+            fragment_offset,
+            more,
+            offset,
+        } => Decoded::Fragment(Fragment {
+            key: Key {
+                source: header.source.into(),
+                destination: header.destination.into(),
+                identification,
+                protocol: 0,
+            },
+            next_header,
+            offset: fragment_offset,
+            more,
+            payload: &datagram[offset..],
+        }),
         PayloadLocation::ParameterProblem { code, pointer } => parameter_problem(code, pointer),
         PayloadLocation::Found {
             next_header,
@@ -212,7 +242,7 @@ impl<'a> InboundBatch<'a> {
             Decoded::Segment(segment) => self.add(segment),
             Decoded::Datagram(datagram) => self.datagrams.push(datagram),
             Decoded::Reply(reply) => self.replies.push(reply),
-            Decoded::Dropped => {}
+            Decoded::Fragment(_) | Decoded::Dropped => {}
         }
     }
 
