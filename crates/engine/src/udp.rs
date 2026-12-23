@@ -496,9 +496,12 @@ impl UdpPlane {
                 }
                 self.relay.target(&config, destination.ip())
             }
-            Packet::Socket { .. } => {
-                self.relay
-                    .socket_target(&config, destination, key.domain.as_deref())
+            Packet::Socket { route, .. } => {
+                let mut target =
+                    self.relay
+                        .socket_target(&config, destination, key.domain.as_deref());
+                target.origin = route.origin;
+                target
             }
         };
         match &target.action {
@@ -795,11 +798,20 @@ async fn forward(
             .await
             .unwrap_or(None);
     }
-    let domain = target.domain();
-    let Action::Route(mut decision) = target.action else {
-        return;
-    };
     let router = relay.config().router.clone();
+    let selected = relay
+        .select(router.as_ref(), flow, &target, protocol, sniffed.as_deref())
+        .await;
+    let domain = target.domain();
+    let mut decision = match selected.unwrap_or(target.action) {
+        Action::Route(decision) => decision,
+        Action::Reject(rule_set) => {
+            shared.block(key.clone(), Cause::Rejected);
+            relay.reject(meter, protocol, domain.or(sniffed), rule_set);
+            return;
+        }
+        Action::Unreachable => return,
+    };
     let mut overridden = false;
     if !target.pinned
         && let Some(host) = sniffed.as_deref()

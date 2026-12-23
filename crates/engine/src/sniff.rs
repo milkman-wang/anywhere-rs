@@ -7,7 +7,8 @@ use tokio::time::timeout;
 use crate::socket::Inbound;
 
 pub(crate) const LIMIT: usize = 8192;
-pub(crate) const DEADLINE: Duration = Duration::from_millis(500);
+// Protocols where the server speaks first wait this long for nothing.
+pub(crate) const DEADLINE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protocol {
@@ -18,6 +19,7 @@ pub enum Protocol {
     Tls,
     Quic,
     Stun,
+    BitTorrent,
 }
 
 pub(crate) struct Detection {
@@ -58,6 +60,13 @@ pub(crate) async fn tcp(stream: &Inbound, seed: &mut Vec<u8>) -> Detection {
 }
 
 fn inspect(mut bytes: &[u8]) -> Option<Detection> {
+    const PEER: &[u8] = b"\x13BitTorrent protocol";
+    if bytes.starts_with(PEER) {
+        return Some(Detection::new(Protocol::BitTorrent));
+    }
+    if PEER.starts_with(bytes) {
+        return None;
+    }
     if bytes.first() != Some(&0x16) {
         return http(bytes);
     }
@@ -178,6 +187,11 @@ pub(crate) fn udp(payload: &[u8]) -> Protocol {
         Protocol::Stun
     } else if InitialPeek::has_supported_long_header(payload) {
         Protocol::Quic
+    } else if [&b"d1:ad2:id20:"[..], b"d1:rd2:id20:"]
+        .iter()
+        .any(|dht| payload.starts_with(dht))
+    {
+        Protocol::BitTorrent
     } else {
         Protocol::Udp
     }

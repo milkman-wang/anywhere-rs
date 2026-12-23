@@ -76,6 +76,33 @@ Keep mark 0x1 through routing and exempt outbound mark 0xff from other capture r
 
 Direct TCP and raw TCP directions of VLESS Vision use nonblocking pipes and `splice` where available on Linux. The relay drains any buffered prefix first and falls back to buffered copies on unsupported systems. Compare deltas of `splicedBytes` with `uploadedBytes` and `downloadedBytes` in an isolated transfer. The splice counter includes both directions. Framed traffic and TUN packets never contribute to it.
 
+### Ordered rules
+
+`--rules FILE` replaces `--routing` with an ordered list and any number of nodes. The first rule whose conditions all hold picks the outbound. Unmatched flows use the node from `--proxy`, or go direct with `--direct`. `--check` validates the file and SIGHUP reloads it.
+
+```json
+{
+  "geosite": "/usr/share/v2ray/geosite.dat",
+  "geoip": "/usr/share/v2ray/geoip.dat",
+  "domainStrategy": "IPIfNonMatch",
+  "outbounds": { "video": { "serverAddress": "...", "serverPort": 443, "outbound": {} } },
+  "rules": [
+    { "name": "bt", "protocol": ["bittorrent"], "outbound": "direct" },
+    { "name": "tv", "source": ["192.168.1.50"], "network": "tcp", "port": "80,443", "outbound": "video" },
+    { "name": "streaming", "domain": ["geosite:netflix", "domain:example.com"], "outbound": "video" },
+    { "name": "lan", "inbound": ["tproxy"], "ip": ["geoip:private"], "outbound": "direct" }
+  ]
+}
+```
+
+- `outbound`: `direct`, `block`, `default` or a key of `outbounds`, whose values have the format of `--proxy`.
+- `domain`: `full:`, `domain:` (with subdomains), `regexp:`, `geosite:name` or `geosite:name@attribute`. A bare word matches any part of the name.
+- `ip` and `source`: addresses, prefixes, `first-last` ranges, `geoip:name` or `geoip:!name`. With both `domain` and `ip`, either may match.
+- `inbound`: `tproxy` (also TUN), `socks` or `server`. `protocol`: `http`, `tls`, `quic` or `bittorrent`.
+- `domainStrategy`: `AsIs` never resolves names for `ip` rules, `IPIfNonMatch` does so when nothing else matched and `IPOnDemand` does so first. The node always receives the original name or address.
+
+Unknown fields, outbounds and categories are errors.
+
 On a Linux test host, run the regular tests with `cargo test -p anywhere-platform`. Run [the privileged TPROXY test](crates/platform/tests/tproxy.sh) as root with the path to the `anywhere-tun` **test executable** as its argument. It needs unshare, ip and nft and creates a temporary network namespace.
 
 ## Linux TUN and configuration

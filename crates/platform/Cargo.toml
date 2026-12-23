@@ -11,7 +11,9 @@ description = "TUN device driver and Linux entry point for Anywhere"
 anywhere-core.workspace = true
 anywhere-engine.workspace = true
 rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex-lite = "0.1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]

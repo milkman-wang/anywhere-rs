@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 #[cfg(not(target_os = "linux"))]
 use anywhere_core::networking::transport::SystemPlatform;
-use anywhere_engine::TunnelConfig;
-use anywhere_platform::{TunDevice, TunnelProfile};
+use anywhere_engine::{Origin, TunnelConfig};
+use anywhere_platform::{RuleList, TunDevice, TunnelProfile};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -33,12 +33,13 @@ use tokio::task::JoinSet;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings FILE] [--network FILE] [--routing FILE]
+const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings FILE] [--network FILE] [--routing FILE | --rules FILE]
     With no listener, provide a bidirectional TUN descriptor on stdin (raw IP, no PI).
     --stdin-tun                   Include stdin TUN alongside socket listeners
     --socks [ADDR:]PORT           SOCKS5 CONNECT and UDP ASSOCIATE (default 127.0.0.1)
     --socks-auth USER:PASS        Require username/password authentication
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
+    --rules reads ordered JSON rules with their outbounds, geosite and geoip (see README).
     Configure routes and exclude outbound sockets before starting.
     Linux options:
       --tproxy [ADDR:]PORT       Transparent TCP/UDP (default [::], dual stack)
@@ -65,6 +66,7 @@ struct Files {
     settings: Option<PathBuf>,
     network: Option<PathBuf>,
     routing: Option<PathBuf>,
+    rules: Option<PathBuf>,
 }
 
 fn listener(value: &str, default: std::net::IpAddr) -> Option<SocketAddr> {
@@ -124,6 +126,7 @@ impl Files {
                 Some("--settings") => &mut files.settings,
                 Some("--network") => &mut files.network,
                 Some("--routing") => &mut files.routing,
+                Some("--rules") => &mut files.rules,
                 _ => return Err(invalid()),
             };
             if field.is_some() {
@@ -131,7 +134,10 @@ impl Files {
             }
             *field = Some(args.next().ok_or_else(invalid)?.into());
         }
-        if direct == files.proxy.is_some() || (files.auth.is_some() && files.socks.is_none()) {
+        if direct == files.proxy.is_some()
+            || (files.auth.is_some() && files.socks.is_none())
+            || (files.routing.is_some() && files.rules.is_some())
+        {
             return Err(invalid());
         }
         #[cfg(any(target_os = "linux", test))]
@@ -160,7 +166,14 @@ impl Files {
             &network,
             routing.as_deref().unwrap_or_default(),
         )?;
-        let config = profile.config();
+        let mut config = profile.config();
+        if let Some(path) = &self.rules {
+            let json = fs::read_to_string(path).map_err(|e| file_error(path, e))?;
+            let rules = RuleList::from_json(&json, config.router.default_decision().route)
+                .map_err(|e| file_error(path, e))?;
+            config.sniffing |= rules.sniffs();
+            config.router = Arc::new(rules);
+        }
         #[cfg(any(target_os = "linux", test))]
         let config = self.router.configure(config);
         Ok((profile, config))
@@ -244,7 +257,11 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
             io::Error::new(e.kind(), format!("Cannot bind SOCKS5 on {address}: {e}"))
         })?;
-        listeners.spawn(socks::serve(listener, device.sockets(), files.auth.clone()));
+        listeners.spawn(socks::serve(
+            listener,
+            device.sockets().with_origin(Origin::Socks),
+            files.auth.clone(),
+        ));
     }
     #[cfg(target_os = "linux")]
     if let Some(address) = files.router.tproxy {

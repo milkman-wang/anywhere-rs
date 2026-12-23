@@ -171,6 +171,8 @@ pub struct HysteriaConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub obfuscation: Option<HysteriaObfuscation>,
     pub server_name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_verify: bool,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +188,8 @@ struct StoredHysteriaConfiguration {
     #[serde(default)]
     obfuscation: Option<HysteriaObfuscation>,
     server_name: String,
+    #[serde(default)]
+    insecure_skip_verify: bool,
 }
 
 impl TryFrom<StoredHysteriaConfiguration> for HysteriaConfiguration {
@@ -205,6 +209,7 @@ impl TryFrom<StoredHysteriaConfiguration> for HysteriaConfiguration {
             download_mbps: stored.download_mbps,
             obfuscation: stored.obfuscation,
             server_name: stored.server_name,
+            insecure_skip_verify: stored.insecure_skip_verify,
         })
     }
 }
@@ -225,6 +230,7 @@ impl HysteriaConfiguration {
             download_mbps: HysteriaCongestionControl::clamp_download_mbps(download_mbps),
             obfuscation,
             server_name: server_name.into(),
+            insecure_skip_verify: false,
         }
     }
 

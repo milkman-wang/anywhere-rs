@@ -21,7 +21,7 @@ use crate::output::Output;
 use crate::relay::{PRESSURE_LOG_INTERVAL, Relay, Throttle};
 use crate::socket::{Accepted, Destination, ReturnPath, SocketIngress};
 use crate::udp::{Datagram, Key, UdpPlane};
-use crate::{OutboundPacket, PacketReceiver, ThroughputTest, TunnelConfig, TunnelStats};
+use crate::{Origin, OutboundPacket, PacketReceiver, ThroughputTest, TunnelConfig, TunnelStats};
 
 #[derive(Debug)]
 pub struct Tunnel {
@@ -34,7 +34,10 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub fn sockets(&self) -> SocketIngress {
-        SocketIngress(self.ingress.subscribe())
+        SocketIngress {
+            ingress: self.ingress.subscribe(),
+            origin: Origin::default(),
+        }
     }
 
     pub fn start_sockets(dialer: Dialer, config: TunnelConfig) -> io::Result<Self> {

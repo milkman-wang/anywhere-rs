@@ -32,7 +32,8 @@ use crate::sniff::{self, Detection};
 use crate::socket::{Accepted, Inbound};
 use crate::throughput_test::{THROUGHPUT_TEST_HOST, ThroughputTest};
 use crate::{
-    Decision, Flow, FlowState, Protocol, Route, Router, TunnelConfig, VlessUdpMode, shadowsocks,
+    AddressLookup, Decision, Flow, FlowState, Origin, Protocol, Request, Route, Router,
+    TunnelConfig, VlessUdpMode, shadowsocks,
 };
 
 const REJECTED_IP_LIMIT: usize = 4096;
@@ -52,6 +53,7 @@ pub(crate) struct Target {
     pub pinned: bool,
     pub action: Action,
     pub lookup: bool,
+    pub origin: Origin,
 }
 
 impl Target {
@@ -62,6 +64,7 @@ impl Target {
             pinned: true,
             action: Action::Route(Decision::new(route)),
             lookup: false,
+            origin: Origin::default(),
         }
     }
 
@@ -291,6 +294,7 @@ impl Relay {
                     pinned: false,
                     action: Action::Unreachable,
                     lookup: false,
+                    origin: Origin::default(),
                 };
             };
             let matched = match entry.verdict {
@@ -311,6 +315,7 @@ impl Relay {
                 pinned: false,
                 action,
                 lookup: matched.is_none() && router.falls_back_to_ip(),
+                origin: Origin::default(),
             };
         }
         self.ip_target(router, ip)
@@ -335,6 +340,7 @@ impl Relay {
             pinned: false,
             action,
             lookup: false,
+            origin: Origin::default(),
         }
     }
 
@@ -358,7 +364,7 @@ impl Relay {
         config.dns.as_deref()?.pool()?.lookup(ip)
     }
 
-    pub async fn resolve_ip_rule(&self, router: &dyn Router, host: &str) -> Option<RouteMatch> {
+    async fn resolve_address(&self, host: &str) -> Option<IpAddr> {
         let addresses = self
             .dialer
             .addresses(host, DialResolution::LocalRequests)
@@ -368,7 +374,49 @@ impl Relay {
             .iter()
             .find(|ip| ip.is_ipv4())
             .or_else(|| addresses.first())?;
-        router.match_ip(*ip)
+        Some(*ip)
+    }
+
+    pub async fn resolve_ip_rule(&self, router: &dyn Router, host: &str) -> Option<RouteMatch> {
+        router.match_ip(self.resolve_address(host).await?)
+    }
+
+    /// Applies ordered rules, once sniffing has had its chance.
+    pub async fn select(
+        &self,
+        router: &dyn Router,
+        flow: Flow,
+        target: &Target,
+        protocol: Protocol,
+        sniffed: Option<&str>,
+    ) -> Option<Action> {
+        let lookup = router.ordered().filter(|_| !target.pinned)?;
+        let mut request = Request {
+            flow,
+            origin: target.origin,
+            protocol,
+            domain: if target.domain {
+                Some(&target.host)
+            } else {
+                sniffed
+            },
+            address: (!target.domain).then(|| flow.destination.ip()),
+        };
+        if target.domain && lookup == AddressLookup::Always {
+            request.address = self.resolve_address(&target.host).await;
+        }
+        let mut selected = router.select(&request);
+        if selected.is_none() && target.domain && lookup == AddressLookup::Unmatched {
+            request.address = self.resolve_address(&target.host).await;
+            if request.address.is_some() {
+                selected = router.select(&request);
+            }
+        }
+        let decision = selected?;
+        Some(match decision.route {
+            Route::Reject => Action::Reject(decision.rule_set),
+            _ => Action::Route(decision),
+        })
     }
 
     pub fn admit_syn(&self, source: SocketAddr, destination: SocketAddr) -> Admission {
@@ -700,7 +748,9 @@ impl Relay {
         let connected = if let Some(vless) = exit.vless() {
             let mode = match self.config().vless_udp {
                 VlessUdpMode::Automatic
-                    if chain.is_empty() && self.config().router.is_default_proxy(config.id) =>
+                    if chain.is_empty()
+                        && (self.config().router.ordered().is_some()
+                            || self.config().router.is_default_proxy(config.id)) =>
                 {
                     VlessUdpMode::Xudp
                 }
@@ -760,6 +810,7 @@ impl Relay {
             pinned: false,
             action: self.action(router, matched),
             lookup: matched.is_none() && router.falls_back_to_ip(),
+            origin: Origin::default(),
         }
     }
 
@@ -770,11 +821,12 @@ impl Relay {
             source: socket.source,
             destination: socket.destination.address(),
         };
-        let target = self.socket_target(
+        let mut target = self.socket_target(
             &self.config(),
             flow.destination,
             socket.destination.domain().map(AsRef::as_ref),
         );
+        target.origin = socket.origin;
         self.forward_tcp(Inbound::Socket(socket), flow, target)
             .await;
     }
@@ -819,11 +871,24 @@ impl Relay {
         if !stream.open() {
             return;
         }
+        let router = self.config().router.clone();
+        let selected = self
+            .select(
+                router.as_ref(),
+                flow,
+                &target,
+                detection.protocol,
+                detection.host.as_deref(),
+            )
+            .await;
+        if !stream.open() {
+            return;
+        }
         let domain = target.domain();
-        let mut decision = match target.action {
+        let mut decision = match selected.unwrap_or(target.action) {
             Action::Route(decision) => decision,
             Action::Reject(rule) => {
-                self.reject(meter, detection.protocol, domain, rule);
+                self.reject(meter, detection.protocol, domain.or(detection.host), rule);
                 stream.deny().await;
                 return;
             }
@@ -835,7 +900,6 @@ impl Relay {
                 return;
             }
         };
-        let router = self.config().router.clone();
         let mut overridden = false;
         if !target.pinned
             && let Some(host) = detection.host.as_deref()

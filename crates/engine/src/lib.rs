@@ -13,7 +13,10 @@ mod tunnel;
 mod udp;
 
 pub use anywhere_ip::{Config as StackConfig, OutboundPacket};
-pub use config::{Decision, DnsService, Flow, Resolver, Route, Router, TunnelConfig, VlessUdpMode};
+pub use config::{
+    AddressLookup, Decision, DnsService, Flow, Origin, Request, Resolver, Route, Router,
+    TunnelConfig, VlessUdpMode,
+};
 pub use journal::{FlowReport, FlowState};
 pub use output::{DirectWriter, PacketReceiver};
 pub use policy::{RESOLVER_ADDRESS, RuleRouter, TunnelDns};

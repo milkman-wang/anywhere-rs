@@ -127,6 +127,9 @@ impl Session {
             &settings.sni
         };
         let mut options = QuicConfig::new(server_name, vec!["h3".into()]);
+        options.allow_insecure = config
+            .hysteria()
+            .is_some_and(|config| config.insecure_skip_verify);
         options.datagrams = true;
         options.tuning = tuning(
             settings.congestion_control,

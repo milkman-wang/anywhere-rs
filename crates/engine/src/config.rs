@@ -9,7 +9,7 @@ use anywhere_core::networking::routing::RouteMatch;
 use anywhere_core::settings::QuicPolicy;
 use anywhere_core::utilities::uuid::Uuid;
 
-use crate::StackConfig;
+use crate::{Protocol, StackConfig};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Flow {
@@ -59,8 +59,45 @@ impl Decision {
     }
 }
 
+/// Where a flow entered the engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Origin {
+    #[default]
+    Transparent,
+    Socks,
+    Server,
+}
+
+/// Everything an ordered rule can test. A flow opened by IP may gain a sniffed `domain`.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub flow: Flow,
+    pub origin: Origin,
+    pub protocol: Protocol,
+    pub domain: Option<&'a str>,
+    pub address: Option<IpAddr>,
+}
+
+/// When a flow opened by domain is resolved for address rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddressLookup {
+    #[default]
+    Never,
+    Unmatched,
+    Always,
+}
+
 pub trait Router: Send + Sync + 'static {
     fn default_decision(&self) -> Decision;
+
+    /// Ordered rules replace the domain and address tables below. `None` means default.
+    fn select(&self, _request: &Request<'_>) -> Option<Decision> {
+        None
+    }
+
+    fn ordered(&self) -> Option<AddressLookup> {
+        None
+    }
 
     fn version(&self) -> u64 {
         0

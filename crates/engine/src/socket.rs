@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 
+use crate::Origin;
 use crate::tunnel::Ingress;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -39,13 +40,23 @@ pub(crate) struct Accepted {
     pub source: SocketAddr,
     pub destination: Destination,
     pub reply: Option<ConnectReply>,
+    pub origin: Origin,
 }
 
 /// New requests follow reconfiguration. Existing flows stop with the old dispatcher.
 #[derive(Clone, Debug)]
-pub struct SocketIngress(pub(crate) watch::Receiver<Option<Arc<Ingress>>>);
+pub struct SocketIngress {
+    pub(crate) ingress: watch::Receiver<Option<Arc<Ingress>>>,
+    pub(crate) origin: Origin,
+}
 
 impl SocketIngress {
+    /// Labels new flows for rules that test the listener.
+    pub fn with_origin(mut self, origin: Origin) -> Self {
+        self.origin = origin;
+        self
+    }
+
     pub fn tcp(
         &self,
         stream: TcpStream,
@@ -55,12 +66,17 @@ impl SocketIngress {
         let mut source = stream.peer_addr()?;
         source.set_ip(source.ip().to_canonical());
         stream.set_nodelay(true)?;
-        let ingress = self.0.borrow().clone().ok_or(io::ErrorKind::BrokenPipe)?;
+        let ingress = self
+            .ingress
+            .borrow()
+            .clone()
+            .ok_or(io::ErrorKind::BrokenPipe)?;
         ingress.accept_socket(Accepted {
             stream,
             source,
             destination,
             reply,
+            origin: self.origin,
         })
     }
 
@@ -77,6 +93,7 @@ impl SocketIngress {
             _end: end,
             route: Arc::new(ReturnPath {
                 id: NEXT.fetch_add(1, Relaxed),
+                origin: self.origin,
                 closed,
                 open: Box::new(open),
             }),
@@ -88,6 +105,7 @@ type Open = dyn Fn(&Destination) -> io::Result<(Arc<UdpSocket>, Vec<u8>)> + Send
 
 pub(crate) struct ReturnPath {
     pub id: u64,
+    pub origin: Origin,
     pub closed: watch::Receiver<()>,
     pub open: Box<Open>,
 }
@@ -108,7 +126,7 @@ impl std::fmt::Debug for UdpAssociation {
 
 impl UdpAssociation {
     pub fn send(&self, source: SocketAddr, destination: Destination, payload: &[u8]) {
-        if let Some(ingress) = self.ingress.0.borrow().as_ref() {
+        if let Some(ingress) = self.ingress.ingress.borrow().as_ref() {
             ingress.datagram(source, destination, payload, self.route.clone());
         }
     }

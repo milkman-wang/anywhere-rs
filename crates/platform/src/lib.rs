@@ -2,8 +2,10 @@
 
 #[cfg(unix)]
 mod device;
+mod geo;
 mod port;
 mod profile;
+mod rules;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod vnet;
 
@@ -29,6 +31,7 @@ use tokio::time::{Instant, sleep_until};
 
 pub use port::PacketPort;
 pub use profile::{ResolverHandle, TunnelProfile};
+pub use rules::RuleList;
 
 #[derive(Clone, Copy, Default)]
 enum Format {

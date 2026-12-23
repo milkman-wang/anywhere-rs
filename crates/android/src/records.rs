@@ -24,6 +24,7 @@ impl From<Protocol> for FlowProtocol {
             Protocol::Tls => Self::Tls,
             Protocol::Quic => Self::Quic,
             Protocol::Stun => Self::Stun,
+            Protocol::BitTorrent => Self::Tcp,
         }
     }
 }
