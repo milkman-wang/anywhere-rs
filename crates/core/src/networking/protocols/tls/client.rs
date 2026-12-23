@@ -27,17 +27,18 @@ use crate::models::{TlsConfiguration, TlsVersion};
 use crate::networking::transport::{ByteTransport, DialResolution, Dialer, TcpTransport};
 use crate::{AnywhereError, EchError, Error, LogScope, Result, TlsError, Traced};
 
-const HANDSHAKE_SERVER_HELLO: u8 = 0x02;
-const HANDSHAKE_ENCRYPTED_EXTENSIONS: u8 = 0x08;
-const HANDSHAKE_CERTIFICATE: u8 = 0x0B;
-const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 0x0F;
-const HANDSHAKE_FINISHED: u8 = 0x14;
+pub(super) const HANDSHAKE_SERVER_HELLO: u8 = 0x02;
+pub(super) const HANDSHAKE_ENCRYPTED_EXTENSIONS: u8 = 0x08;
+pub(super) const HANDSHAKE_CERTIFICATE: u8 = 0x0B;
+pub(super) const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 0x0F;
+pub(super) const HANDSHAKE_FINISHED: u8 = 0x14;
 const HANDSHAKE_COMPRESSED_CERTIFICATE: u8 = 0x19;
-const EXTENSION_ALPN: u16 = 0x0010;
-const EXTENSION_SUPPORTED_VERSIONS: u16 = 0x002B;
-const EXTENSION_KEY_SHARE: u16 = 0x0033;
-const GROUP_X25519: u16 = 0x001D;
-const GROUP_X25519_MLKEM768: u16 = 0x11EC;
+pub(super) const EXTENSION_ALPN: u16 = 0x0010;
+const EXTENSIONS_APPLICATION_SETTINGS: [u16; 2] = [0x4469, 0x44cd];
+pub(super) const EXTENSION_SUPPORTED_VERSIONS: u16 = 0x002B;
+pub(super) const EXTENSION_KEY_SHARE: u16 = 0x0033;
+pub(super) const GROUP_X25519: u16 = 0x001D;
+pub(super) const GROUP_X25519_MLKEM768: u16 = 0x11EC;
 const VERSION_TLS13: u16 = 0x0304;
 const MAX_HANDSHAKE_RECORD: usize = 16384 + 256;
 const MAX_CERTIFICATE_LEN: usize = 1 << 24;
@@ -335,6 +336,7 @@ impl TlsClient {
         let mut messages = plaintext;
         let mut certificates: Vec<Vec<u8>> = Vec::new();
         let mut negotiated_alpn = None;
+        let mut application_settings = None;
         let mut certificate_verify: Option<CertificateVerify> = None;
         'flight: loop {
             while let Some(message) = take_message(&mut messages) {
@@ -342,6 +344,7 @@ impl TlsClient {
                 match message[0] {
                     HANDSHAKE_ENCRYPTED_EXTENSIONS => {
                         negotiated_alpn = parse_encrypted_extensions(body);
+                        application_settings = accepted_application_settings(body);
                         if let Some(ech) = ech.as_mut() {
                             ech.read_encrypted_extensions(body);
                         }
@@ -456,13 +459,33 @@ impl TlsClient {
         let transcript_hash = suite.transcript_hash(&transcript);
         let application =
             derive_application_secrets(suite, &secrets.handshake_secret, &transcript_hash);
-        let verify_data =
-            finished_verify_data(suite, &secrets.client_traffic_secret, &transcript_hash);
+        let mut messages = Vec::new();
+        if let Some([high, low]) = application_settings.map(u16::to_be_bytes) {
+            // The server waits for our settings, which are empty.
+            messages.extend([
+                HANDSHAKE_ENCRYPTED_EXTENSIONS,
+                0,
+                0,
+                6,
+                0,
+                4,
+                high,
+                low,
+                0,
+                0,
+            ]);
+            transcript.extend_from_slice(&messages);
+        }
+        let verify_data = finished_verify_data(
+            suite,
+            &secrets.client_traffic_secret,
+            &suite.transcript_hash(&transcript),
+        );
         let mut client = Direction::new(suite, secrets.client_traffic_secret)?;
         let mut flight = vec![CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01];
-        let mut finished = vec![HANDSHAKE_FINISHED, 0, 0, verify_data.len() as u8];
-        finished.extend_from_slice(&verify_data);
-        client.seal(&finished, CONTENT_HANDSHAKE, &mut flight)?;
+        messages.extend([HANDSHAKE_FINISHED, 0, 0, verify_data.len() as u8]);
+        messages.extend_from_slice(&verify_data);
+        client.seal(&messages, CONTENT_HANDSHAKE, &mut flight)?;
         transport.send(Bytes::from(flight)).await?;
 
         Ok(Handshake::Tls13(Established {
@@ -666,6 +689,21 @@ impl<'a> ServerHello<'a> {
     }
 }
 
+/// The number of the application settings extension if the server accepts it.
+fn accepted_application_settings(body: &[u8]) -> Option<u16> {
+    let mut cursor = Cursor(body);
+    cursor.u16()?;
+    while !cursor.is_empty() {
+        let kind = cursor.u16()?;
+        let length = cursor.u16()?;
+        cursor.take(length.into())?;
+        if EXTENSIONS_APPLICATION_SETTINGS.contains(&kind) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
 fn parse_encrypted_extensions(body: &[u8]) -> Option<String> {
     let mut cursor = Cursor(body);
     let extensions_len = usize::from(cursor.u16()?);
@@ -772,5 +810,23 @@ impl CertificateVerify {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted_application_settings_are_found() {
+        for (body, expected) in [
+            (&[0, 0][..], None),
+            (&[0, 4, 0, 0, 0, 0], None),
+            (&[0, 9, 0, 0, 0, 0, 0x44, 0xcd, 0, 1, 7], Some(0x44cd)),
+            (&[0, 4, 0x44, 0x69, 0, 0], Some(0x4469)),
+            (&[0, 4, 0x44, 0xcd, 0, 9], None),
+        ] {
+            assert_eq!(accepted_application_settings(body), expected);
+        }
     }
 }

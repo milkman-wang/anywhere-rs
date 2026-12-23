@@ -52,7 +52,7 @@ Accept Shadowsocks 2022 clients over TCP and UDP with `--ss-server FILE`. It com
 
 `users`, `tcp` and `udp` are optional. With users, a client's password is `server password:user password`, and the method must be an AES one. The other methods, `2022-blake3-aes-256-gcm` and `2022-blake3-chacha20-poly1305`, need 32-byte keys. The clocks of both sides may differ by 30 seconds at most. The file is read once at startup, and `--check` validates it.
 
-Accept Trojan, VLESS or AnyTLS clients over TLS 1.3 with `--server FILE`. It combines with the other listeners in the same way:
+Accept Trojan, VLESS or AnyTLS clients over TLS 1.3 or REALITY with `--server FILE`. It combines with the other listeners in the same way:
 
 ```json
 {
@@ -65,7 +65,20 @@ Accept Trojan, VLESS or AnyTLS clients over TLS 1.3 with `--server FILE`. It com
 }
 ```
 
-`protocol` is `trojan`, `vless` or `anytls`. Trojan and AnyTLS users have a `password` instead of `uuid` and `flow`. `name`, `flow` and `alpn` are optional, and a VLESS user with a flow must use it for TCP. All three carry UDP: VLESS as XUDP or plain packets, and AnyTLS as UDP over TCP. VLESS also accepts Mux.Cool. A renewed certificate is picked up within ten minutes, and other changes need a restart. A client with wrong credentials is disconnected. There is no fallback to a web server, no REALITY and no transport other than raw TCP.
+`protocol` is `trojan`, `vless` or `anytls`. Trojan and AnyTLS users have a `password` instead of `uuid` and `flow`. `name`, `flow` and `alpn` are optional, and a VLESS user with a flow must use it for TCP. All three carry UDP: VLESS as XUDP or plain packets, and AnyTLS as UDP over TCP. VLESS also accepts Mux.Cool. A renewed certificate is picked up within ten minutes, and other changes need a restart. A client with wrong credentials is disconnected. There is no fallback to a web server and no transport other than raw TCP.
+
+For REALITY, replace `certificate`, `key` and `alpn` with:
+
+```json
+"reality": {
+  "target": "www.example.com:443",
+  "server_names": ["www.example.com"],
+  "private_key": "<xray x25519>",
+  "short_ids": ["<openssl rand -hex 8>"]
+}
+```
+
+`target` must speak TLS 1.3 and have a certificate for every name. Each connection also opens one to it. Clients need the public key, one of the names and a short ID, which `""` makes optional. Everyone else is connected to the target and sees its certificate. The server answers clients itself, with records as long as those of the target. It connects to the target for each name at startup and once a day to learn which records follow a handshake. It accepts clients with and without X25519MLKEM768. ML-DSA-65, the PROXY protocol, limits on the client's version or clock, and rate limits for other visitors are not supported.
 
 With `"protocol": "hysteria2"` the same option accepts Hysteria 2 clients over UDP:
 

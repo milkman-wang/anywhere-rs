@@ -5,6 +5,7 @@ use anywhere_engine::{TunnelConfig, VlessUdpMode};
 use anywhere_platform::{TunDevice, TunnelProfile};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -12,8 +13,8 @@ use super::ss_server::bind_tcp;
 use super::ss_server::tests::{destinations, echo, exchange_tcp, exchange_udp, open, within};
 use super::*;
 
-const UUID: &str = "11111111-2222-4333-8444-555555555555";
-const VISION: &str = "xtls-rprx-vision";
+pub(in super::super) const UUID: &str = "11111111-2222-4333-8444-555555555555";
+pub(in super::super) const VISION: &str = "xtls-rprx-vision";
 
 /// The tests may run on another machine than the build.
 pub(in super::super) fn file(name: &str) -> PathBuf {
@@ -38,7 +39,7 @@ fn options(protocol: &str, user: Value) -> Value {
     })
 }
 
-fn load(options: &Value) -> io::Result<Server> {
+pub(in super::super) fn load(options: &Value) -> io::Result<Server> {
     parse(options).map(|server| match server {
         Loaded::Tls(server) => server,
         Loaded::Hysteria(_) => panic!("another protocol"),
@@ -60,9 +61,9 @@ pub(in super::super) fn parse(options: &Value) -> io::Result<Loaded> {
     server
 }
 
-struct Running {
-    device: TunDevice,
-    port: u16,
+pub(in super::super) struct Running {
+    pub device: TunDevice,
+    pub port: u16,
     _tasks: JoinSet<io::Result<()>>,
 }
 
@@ -71,12 +72,17 @@ fn start(protocol: &str, user: Value) -> Running {
     if protocol == "vless" {
         options["users"].as_array_mut().unwrap().remove(0);
     }
-    let server = load(&options).unwrap();
+    run(&options)
+}
+
+pub(in super::super) fn run(options: &Value) -> Running {
+    let server = load(options).unwrap();
     let device = TunDevice::start_sockets(Dialer::system(), TunnelConfig::default()).unwrap();
     let listener = bind_tcp("[::]:0".parse().unwrap(), None).unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut tasks = JoinSet::new();
-    tasks.spawn(serve(listener, server, device.sockets()));
+    let dialer = watch::channel(Dialer::system()).1;
+    tasks.spawn(serve(listener, server, dialer, device.sockets()));
     Running {
         device,
         port,
@@ -96,6 +102,16 @@ fn client(ip: &str, port: u16, protocol: &str, user: &Value, udp: VlessUdpMode) 
     for (key, value) in user.as_object().unwrap() {
         node[key] = value.clone();
     }
+    connect(ip, port, protocol, node, udp)
+}
+
+pub(in super::super) fn connect(
+    ip: &str,
+    port: u16,
+    protocol: &str,
+    node: Value,
+    udp: VlessUdpMode,
+) -> TunDevice {
     let node = json!({
         "serverAddress": ip, "serverPort": port,
         "outbound": {"protocol": protocol, protocol: node},
@@ -341,7 +357,7 @@ fn configuration_and_certificate_renewal() {
         &server.certificate.current(&server.configuration)
     ));
     let tls = server.certificate.current(&server.configuration);
-    server.configuration.key = "/nonexistent".into();
+    server.configuration.key = Some("/nonexistent".into());
     expire(&mut server);
     assert!(Arc::ptr_eq(
         &tls,

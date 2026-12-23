@@ -7,6 +7,8 @@ mod linux;
 #[path = "madvise.rs"]
 #[allow(unsafe_code, reason = "The allocator calls this C function")]
 mod madvise;
+#[path = "reality_server.rs"]
+mod reality_server;
 #[cfg(any(target_os = "linux", test))]
 #[path = "router.rs"]
 mod router;
@@ -33,6 +35,7 @@ use anywhere_core::networking::transport::SystemPlatform;
 use anywhere_engine::{Origin, TunnelConfig};
 use anywhere_platform::{RuleList, TunDevice, TunnelProfile};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
@@ -258,6 +261,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let platform = SystemPlatform;
     let (mut dialer, mut resolvers) = profile.tunnel_dialer(platform);
+    let (dialers, _) = watch::channel(dialer.clone());
     let device = if files.use_tun() {
         #[cfg(target_os = "linux")]
         let device = TunDevice::start_linux(
@@ -307,7 +311,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
         match server {
             tls_server::Loaded::Tls(server) => {
                 let tcp = ss_server::bind_tcp(address, mark).map_err(failed)?;
-                listeners.spawn(tls_server::serve(tcp, server, sockets));
+                listeners.spawn(tls_server::serve(tcp, server, dialers.subscribe(), sockets));
             }
             tls_server::Loaded::Hysteria(server) => {
                 let udp = ss_server::bind_udp(address, mark).map_err(failed)?;
@@ -399,6 +403,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
                         let (next_dialer, next_resolvers) = next.tunnel_dialer(platform);
                         let result = device.reconfigure(next_dialer.clone(), config).await;
                         if result.is_ok() {
+                            dialers.send_replace(next_dialer.clone());
                             (profile, dialer, resolvers) = (next, next_dialer, next_resolvers);
                         }
                         result

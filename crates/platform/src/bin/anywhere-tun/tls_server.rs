@@ -1,4 +1,4 @@
-//! Trojan, VLESS and AnyTLS servers over TLS 1.3.
+//! Trojan, VLESS and AnyTLS servers over TLS 1.3 or REALITY.
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -13,11 +13,12 @@ use anywhere_core::networking::protocols::core::socks_address::{
 };
 use anywhere_core::networking::protocols::quic::QuicServerTls;
 use anywhere_core::networking::protocols::server::{
-    ServerConfiguration, ServerProtocol, ServerRequest, ServerUsers, StreamReader, StreamWriter,
-    TlsStreamReader, TlsStreamWriter,
+    ServerConfiguration, ServerProtocol, ServerRequest, ServerSecurity, ServerUsers, StreamReader,
+    StreamWriter, TlsStreamReader, TlsStreamWriter,
 };
-use anywhere_core::networking::protocols::tls::TlsServer;
+use anywhere_core::networking::protocols::tls::{TlsServer, TlsServerReader, TlsServerWriter};
 use anywhere_core::networking::protocols::vless::vision_udp::{Frame, Network, Status, Target};
+use anywhere_core::networking::transport::Dialer;
 use anywhere_engine::{
     Destination, Reply, SocketIngress, StreamEvent, StreamInput, UdpAssociation, receive,
 };
@@ -26,8 +27,10 @@ use socket2::SockRef;
 use tokio::io::Interest;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
+use super::reality_server::{self, Accepted};
 use super::socks::destination;
 use super::ss_server::{self, HANDSHAKE_TIMEOUT, KEEPALIVE, Shared, is_listener, read};
 
@@ -58,7 +61,7 @@ struct Current<T> {
     checked: Instant,
 }
 
-pub(super) struct Server<T = TlsServer> {
+pub(super) struct Server<T = ServerSecurity> {
     pub configuration: ServerConfiguration,
     pub users: ServerUsers,
     pub certificate: Certificate<T>,
@@ -79,7 +82,7 @@ pub(super) fn load(path: &Path) -> io::Result<Loaded> {
     if configuration.protocol == ServerProtocol::Hysteria2 {
         Server::new(configuration, users, ServerConfiguration::load_quic).map(Loaded::Hysteria)
     } else {
-        Server::new(configuration, users, ServerConfiguration::load_tls).map(Loaded::Tls)
+        Server::new(configuration, users, ServerConfiguration::load_security).map(Loaded::Tls)
     }
     .map_err(|e| failed(e.kind(), e.to_string()))
 }
@@ -135,34 +138,76 @@ impl<T> Certificate<T> {
 }
 
 fn modified(configuration: &ServerConfiguration) -> [Option<SystemTime>; 2] {
-    [&configuration.certificate, &configuration.key]
-        .map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+    [&configuration.certificate, &configuration.key].map(|path| {
+        std::fs::metadata(path.as_ref()?)
+            .and_then(|m| m.modified())
+            .ok()
+    })
 }
 
 pub(super) async fn serve(
     listener: TcpListener,
     server: Server,
+    dialer: watch::Receiver<Dialer>,
     ingress: SocketIngress,
 ) -> io::Result<()> {
     let bound = listener.local_addr()?;
+    let security = server.certificate.current(&server.configuration);
+    let learn = async {
+        match &*security {
+            ServerSecurity::Reality(reality) => {
+                let current = || dialer.borrow().clone();
+                let is_own = move |address| is_listener(bound, &Destination::Address(address));
+                let target = reality.connect(&current(), is_own).await;
+                if reality.is_looped() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "The REALITY target is the server itself",
+                    ));
+                }
+                drop(target);
+                reality.clone().learn(current, is_own).await;
+            }
+            ServerSecurity::Tls(_) => std::future::pending().await,
+        }
+        Ok(())
+    };
     let server = Arc::new(server);
-    ss_server::serve(listener, move |stream| {
-        let (server, ingress) = (server.clone(), ingress.clone());
-        async move { accept(stream, bound, &server, ingress).await }
-    })
-    .await
+    let serve = ss_server::serve(listener, |stream| {
+        let (server, dialer, ingress) = (server.clone(), dialer.borrow().clone(), ingress.clone());
+        async move { accept(stream, bound, &server, &dialer, ingress).await }
+    });
+    tokio::select! {
+        result = serve => result,
+        result = learn => result,
+    }
 }
 
 async fn accept(
     stream: TcpStream,
     bound: SocketAddr,
     server: &Server,
+    dialer: &Dialer,
     ingress: SocketIngress,
 ) -> io::Result<Option<Shared>> {
     stream.set_nodelay(true)?;
-    let (request, reader, writer) =
-        timeout(HANDSHAKE_TIMEOUT, handshake(&stream, server)).await??;
     let _ = SockRef::from(&stream).set_tcp_keepalive(&KEEPALIVE);
+    let security = server.certificate.current(&server.configuration);
+    let (reader, writer) = match &*security {
+        ServerSecurity::Tls(tls) => timeout(HANDSHAKE_TIMEOUT, handshake(&stream, tls)).await??,
+        ServerSecurity::Reality(reality) => {
+            match reality_server::accept(&stream, bound, reality, dialer).await? {
+                Accepted::Client(reader, writer) => (reader, writer),
+                Accepted::Stranger(stranger) => {
+                    return Ok(Some(Box::pin(async move {
+                        let _ = stranger.relay(stream).await;
+                    })));
+                }
+            }
+        }
+    };
+    let (request, reader, writer) =
+        timeout(HANDSHAKE_TIMEOUT, open(&stream, server, reader, writer)).await??;
     let ServerRequest::Tcp(target) = request else {
         let mut source = stream.peer_addr()?;
         source.set_ip(source.ip().to_canonical());
@@ -186,28 +231,32 @@ async fn accept(
     Ok(None)
 }
 
-async fn handshake(
+pub(super) async fn handshake(
+    stream: &TcpStream,
+    tls: &TlsServer,
+) -> io::Result<(TlsServerReader, TlsServerWriter)> {
+    let mut handshake = tls.handshake().map_err(io::Error::other)?;
+    loop {
+        read(stream, &mut handshake.input).await?;
+        let progress = handshake.advance();
+        write(stream, &std::mem::take(&mut handshake.output)).await?;
+        if let Some(streams) = progress.map_err(io::Error::other)? {
+            return Ok(streams);
+        }
+    }
+}
+
+/// Reads the client's request.
+async fn open(
     stream: &TcpStream,
     server: &Server,
+    reader: TlsServerReader,
+    writer: TlsServerWriter,
 ) -> io::Result<(
     ServerRequest<Destination>,
     Box<TlsStreamReader>,
     Box<TlsStreamWriter>,
 )> {
-    let mut handshake = server
-        .certificate
-        .current(&server.configuration)
-        .handshake()
-        .map_err(io::Error::other)?;
-    let (reader, writer) = loop {
-        read(stream, &mut handshake.input).await?;
-        let progress = handshake.advance();
-        write(stream, &std::mem::take(&mut handshake.output)).await?;
-        if let Some(streams) = progress.map_err(io::Error::other)? {
-            break streams;
-        }
-    };
-    drop(handshake);
     let mut reader = StreamReader::Tls(Box::new(TlsStreamReader::new(reader)));
     let mut writer = Box::new(TlsStreamWriter::new(writer));
     let mut data = BytesMut::new();
@@ -231,7 +280,7 @@ async fn handshake(
     Ok((session.request, reader, writer))
 }
 
-async fn write(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
+pub(super) async fn write(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         stream.writable().await?;
         match stream.try_write(data) {

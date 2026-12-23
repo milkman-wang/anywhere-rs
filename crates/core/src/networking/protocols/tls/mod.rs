@@ -4,6 +4,7 @@ pub mod client_hello_builder;
 pub mod ech;
 pub(crate) mod key_derivation;
 mod reality;
+mod reality_server;
 mod record_connection;
 mod server;
 mod tls12_handshake;
@@ -16,6 +17,9 @@ pub use certificate_policy::{
 pub use client::TlsClient;
 pub use key_derivation::Tls13CipherSuite;
 pub use reality::RealityClient;
+pub use reality_server::{
+    RealityClientHello, RealityFlight, RealityHello, RealityServer, RealityServerConfiguration,
+};
 pub use record_connection::TlsRecordConnection;
 pub(crate) use server::server_context;
 pub use server::{

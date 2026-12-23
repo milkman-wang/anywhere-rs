@@ -69,8 +69,34 @@ impl Direction {
         self.seal_record(&mut output[start..], content_type)
     }
 
+    /// Seals content into a record of a certain length, header and tag included.
+    pub(super) fn seal_padded(
+        &mut self,
+        content: &[u8],
+        content_type: u8,
+        length: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        if length < RECORD_HEADER_LEN + content.len() + 1 + TAG_LEN {
+            return Err(record_error(TlsRecordError::EncryptionFailed));
+        }
+        let start = output.len();
+        output.extend_from_slice(&[0; RECORD_HEADER_LEN]);
+        output.extend_from_slice(content);
+        output.push(content_type);
+        output.resize(start + length, 0);
+        self.protect(&mut output[start..])
+    }
+
     /// Completes a record around the content between its header and trailer.
     pub(super) fn seal_record(&mut self, record: &mut [u8], content_type: u8) -> Result<()> {
+        if let Some(kind) = record.iter_mut().rev().nth(TAG_LEN) {
+            *kind = content_type;
+        }
+        self.protect(record)
+    }
+
+    fn protect(&mut self, record: &mut [u8]) -> Result<()> {
         let (header, sealed) = record.split_at_mut(RECORD_HEADER_LEN);
         let sealed_len = sealed.len() as u16;
         header[..3].copy_from_slice(&[CONTENT_APPLICATION_DATA, 0x03, 0x03]);
@@ -78,9 +104,6 @@ impl Direction {
         let (plaintext, tag) = sealed
             .split_last_chunk_mut::<TAG_LEN>()
             .ok_or_else(|| record_error(TlsRecordError::EncryptionFailed))?;
-        if let Some(last) = plaintext.last_mut() {
-            *last = content_type;
-        }
         self.aead
             .seal_in_place(
                 &record_nonce(&self.iv, self.sequence),

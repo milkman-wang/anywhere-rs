@@ -233,22 +233,34 @@ impl TlsServerHandshake {
         if client.is_empty() || server.is_empty() {
             return Err(failed("missing traffic secrets"));
         }
-        let update = Arc::new(AtomicBool::new(false));
         // BoringSSL reads one record at a time, so the rest belongs to the application.
         let received = std::mem::take(&mut stream.get_mut().input);
-        Ok((
-            TlsServerReader {
-                ingress: Ingress::tls13(Direction::new(suite, client)?, received),
-                update: update.clone(),
-                needed: RECORD_HEADER_LEN,
-            },
-            TlsServerWriter {
-                direction: Direction::new(suite, server)?,
-                update,
-                open: None,
-            },
+        Ok(split(
+            Direction::new(suite, client)?,
+            Direction::new(suite, server)?,
+            received,
         ))
     }
+}
+
+/// The two halves of a connection after its handshake.
+pub(super) fn split(
+    client: Direction,
+    server: Direction,
+    received: BytesMut,
+) -> (TlsServerReader, TlsServerWriter) {
+    let update = Arc::new(AtomicBool::new(false));
+    let reader = TlsServerReader {
+        ingress: Ingress::tls13(client, received),
+        update: update.clone(),
+        needed: RECORD_HEADER_LEN,
+    };
+    let writer = TlsServerWriter {
+        direction: server,
+        update,
+        open: None,
+    };
+    (reader, writer)
 }
 
 pub struct TlsServerReader {

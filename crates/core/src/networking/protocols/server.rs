@@ -1,7 +1,8 @@
-//! Accepts Trojan, VLESS and AnyTLS clients over TLS 1.3, and Hysteria2 clients over QUIC.
+//! Accepts Trojan, VLESS and AnyTLS clients over TLS 1.3 or REALITY, and Hysteria2 clients over QUIC.
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bytes::{Buf, Bytes, BytesMut};
 use serde::Deserialize;
@@ -10,7 +11,9 @@ use super::core::socks_address::{self, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6};
 use super::hysteria::HysteriaObfuscation;
 use super::quic::QuicServerTls;
 use super::shadowsocks::{ShadowsocksServerReader, ShadowsocksServerWriter};
-use super::tls::{TlsServer, TlsServerReader, TlsServerWriter};
+use super::tls::{
+    RealityServer, RealityServerConfiguration, TlsServer, TlsServerReader, TlsServerWriter,
+};
 use super::trojan::{COMMAND_TCP, COMMAND_UDP, password_key};
 use super::vless::VISION_FLOW;
 use super::vless::vision::{self, VisionReader, VisionWriter};
@@ -59,8 +62,10 @@ pub struct ServerConfiguration {
     pub listen: SocketAddr,
     pub users: Vec<ServerUser>,
     /// PEM files. The chain starts with the server's own certificate.
-    pub certificate: PathBuf,
-    pub key: PathBuf,
+    pub certificate: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    /// Replaces the certificate.
+    pub reality: Option<RealityServerConfiguration>,
     #[serde(default)]
     pub alpn: Vec<String>,
     /// Limits for Hysteria2 connections, from the server's side. A client may ask for less.
@@ -84,10 +89,24 @@ pub struct ServerUser {
     pub flow: Option<String>,
 }
 
+/// How a server secures its TCP connections.
+#[derive(Debug)]
+pub enum ServerSecurity {
+    Tls(TlsServer),
+    Reality(Arc<RealityServer>),
+}
+
 impl ServerConfiguration {
-    pub fn load_tls(&self) -> std::io::Result<TlsServer> {
+    pub fn load_security(&self) -> std::io::Result<ServerSecurity> {
+        if let Some(reality) = &self.reality {
+            return RealityServer::new(reality)
+                .map(|server| ServerSecurity::Reality(Arc::new(server)))
+                .map_err(std::io::Error::other);
+        }
         let [certificate, key] = self.read_certificate()?;
-        TlsServer::new(&certificate, &key, &self.alpn).map_err(std::io::Error::other)
+        TlsServer::new(&certificate, &key, &self.alpn)
+            .map(ServerSecurity::Tls)
+            .map_err(std::io::Error::other)
     }
 
     /// The same certificate for Hysteria2.
@@ -97,7 +116,8 @@ impl ServerConfiguration {
     }
 
     fn read_certificate(&self) -> std::io::Result<[Vec<u8>; 2]> {
-        let read = |path: &PathBuf| {
+        let read = |path: &Option<PathBuf>| {
+            let path = path.as_ref().ok_or(std::io::ErrorKind::InvalidInput)?;
             std::fs::read(path)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
         };
@@ -148,6 +168,19 @@ impl ServerUsers {
                     || configuration.obfuscation.is_some())
         {
             return Err(protocol.invalid("an option belongs to another protocol"));
+        }
+        // The target chooses the protocol for REALITY.
+        let secured = if configuration.reality.is_some() {
+            !hysteria
+                && configuration.certificate.is_none()
+                && configuration.key.is_none()
+                && configuration.alpn.is_empty()
+        } else {
+            configuration.certificate.is_some() && configuration.key.is_some()
+        };
+        if !secured {
+            return Err(protocol
+                .invalid("the server needs a certificate with its key, or reality without ALPN"));
         }
         if configuration
             .obfuscation

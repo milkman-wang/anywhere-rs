@@ -12,7 +12,7 @@ use crate::utilities::unix_time;
 use crate::{AnywhereError, Error, LogScope, ProxyError, Result, Traced, Wire};
 
 const VERSION: [u8; 3] = [26, 9, 9];
-const SESSION_ID_OFFSET: usize = 4 + 2 + 32 + 1;
+pub(super) const SESSION_ID_OFFSET: usize = 4 + 2 + 32 + 1;
 
 #[derive(Clone, Debug)]
 pub struct RealityClient {
@@ -104,11 +104,8 @@ impl RealityClient {
         random: &[u8; 32],
         key: &x25519::KeyPair,
     ) -> Result<Authentication> {
-        let secret = x25519::key_agreement(&key.private_key, &self.public_key)
-            .map_err(|_| handshake_failed("invalid Reality peer key"))?;
-        let prk = hkdf_extract(HashAlgorithm::Sha256, &random[..20], &secret);
-        let mut auth_key = [0; 32];
-        hkdf_expand(HashAlgorithm::Sha256, &prk, b"REALITY", &mut auth_key);
+        let auth_key = authentication_key(&key.private_key, &self.public_key, random)
+            .ok_or_else(|| handshake_failed("invalid Reality peer key"))?;
         let mut payload = [0; 16];
         payload[..3].copy_from_slice(&VERSION);
         payload[4..8].copy_from_slice(&(unix_time() as u32).to_be_bytes());
@@ -128,6 +125,19 @@ impl RealityClient {
             session_id,
         })
     }
+}
+
+/// Both sides derive the same key.
+pub(super) fn authentication_key(
+    private: &[u8; 32],
+    public: &[u8; 32],
+    random: &[u8; 32],
+) -> Option<[u8; 32]> {
+    let secret = x25519::key_agreement(private, public).ok()?;
+    let prk = hkdf_extract(HashAlgorithm::Sha256, &random[..20], &secret);
+    let mut key = [0; 32];
+    hkdf_expand(HashAlgorithm::Sha256, &prk, b"REALITY", &mut key);
+    Some(key)
 }
 
 pub(super) struct Authentication {

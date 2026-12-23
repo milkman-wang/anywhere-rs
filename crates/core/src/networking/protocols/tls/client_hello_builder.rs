@@ -463,7 +463,7 @@ pub(super) fn build_fingerprinted_parts(
     } else {
         fingerprint
     };
-    match resolved {
+    let mut parts = match resolved {
         TlsFingerprint::Chrome155 => build_chrome_155(
             random,
             server_name,
@@ -508,7 +508,27 @@ pub(super) fn build_fingerprinted_parts(
         TlsFingerprint::Ios14 => build_ios_14(random, server_name, public_key, alpn),
         TlsFingerprint::Edge106 => build_edge_106(random, server_name, public_key, alpn),
         TlsFingerprint::Random => panic!("random fingerprint must be resolved before dispatch"),
+    };
+    parts.extensions = with_protocols(parts.extensions, alpn);
+    parts
+}
+
+/// An empty list is invalid, so a client without protocols sends no such extension.
+fn with_protocols(extensions: Vec<u8>, alpn: Option<&[String]>) -> Vec<u8> {
+    if alpn.is_none_or(|protocols| !protocols.is_empty()) {
+        return extensions;
     }
+    let mut extensions = &extensions[..];
+    let mut kept = Vec::with_capacity(extensions.len());
+    while let Some(&[a, b, c, d]) = extensions.first_chunk() {
+        let length = 4 + usize::from(u16::from_be_bytes([c, d]));
+        let (extension, rest) = extensions.split_at(length);
+        if ![0x0010, 0x4469, 0x44CD].contains(&u16::from_be_bytes([a, b])) {
+            kept.extend_from_slice(extension);
+        }
+        extensions = rest;
+    }
+    kept
 }
 
 const CHROME_155_TRUST_ANCHOR_IDS: [&[u8]; 28] = [
@@ -1506,7 +1526,13 @@ pub(super) fn build_ech_inner_hello(
         extension(super::ech::ECH_EXTENSION_CODEPOINT, &[0x01]),
     ];
 
-    assemble_client_hello(random, session_id, &suites, &extensions.concat(), false)
+    assemble_client_hello(
+        random,
+        session_id,
+        &suites,
+        &with_protocols(extensions.concat(), alpn),
+        false,
+    )
 }
 
 pub(super) fn build_ech_outer_hello(
@@ -1561,7 +1587,13 @@ pub(super) fn build_ech_outer_hello(
 
     shuffle_chrome_extensions(&mut extensions, random);
 
-    assemble_client_hello(random, session_id, &suites, &extensions.concat(), true)
+    assemble_client_hello(
+        random,
+        session_id,
+        &suites,
+        &with_protocols(extensions.concat(), alpn),
+        true,
+    )
 }
 
 #[derive(Debug)]
@@ -1628,4 +1660,34 @@ pub(super) fn build_ech_client_hello(
         outer_message,
         context,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_protocol_list_is_left_out() {
+        let parts = |alpn: &[String]| {
+            let parts = build_fingerprinted_parts(
+                TlsFingerprint::DEFAULT,
+                &[1; 32],
+                "example.com",
+                &[2; 32],
+                Some(alpn),
+                true,
+                None,
+            );
+            let (mut rest, mut kinds) = (&parts.extensions[..], Vec::new());
+            while let Some(&[a, b, c, d]) = rest.first_chunk() {
+                kinds.push(u16::from_be_bytes([a, b]));
+                rest = &rest[4 + usize::from(u16::from_be_bytes([c, d]))..];
+            }
+            kinds
+        };
+        let mut kinds = parts(&["h2".into()]);
+        assert!(kinds.contains(&0x0010) && kinds.contains(&0x4469));
+        kinds.retain(|kind| ![0x0010, 0x4469].contains(kind));
+        assert_eq!(parts(&[]), kinds);
+    }
 }
