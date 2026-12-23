@@ -37,46 +37,11 @@ anywhere-tun --proxy node.json --socks 127.0.0.1:1080 --socks-auth 'user:pass'
 
 CONNECT and UDP ASSOCIATE preserve domain names for routing and for proxies that resolve names remotely. A direct route or an IP fallback rule may perform a local lookup. Each UDP association uses its own port, accepts the TCP peer's IP and the requested or first valid source port, and ends when the control connection closes. Fragmented SOCKS datagrams and BIND are unsupported. Passwords are visible in process arguments and travel in cleartext. Keep this listener on a trusted network.
 
-On Linux, `--tproxy PORT` binds transparent TCP and UDP sockets on `[::]` for both families. Specify `--tproxy 0.0.0.0:12345` for IPv4 only. Grant `CAP_NET_ADMIN` and allow binding privileged ports for UDP replies when required. The listener reads the original destination and sends replies from that address and port. Each flow retains its reply socket until it expires or closes.
-
-```sh
-printf '%s\n' '{"proxyMode":"strictGlobal","quicPolicy":"unblocked","blockWebRTC":false}' >settings.json
-anywhere-tun --proxy node.json --settings settings.json --tproxy 12345 --socks 1080 \
-  --fwmark 0xff --no-dns-intercept --stats-file /tmp/anywhere-stats.json
-```
-
 With listeners, add `--tun NAME` or `--stdin-tun` to include TUN. With neither listener nor a named device, stdin must be a configured TUN descriptor. Socket listeners forward DNS as ordinary traffic. Only TUN uses built-in DNS interception and synthetic address mapping, disabled by `--no-dns-intercept`. All inputs share routing, outbound sessions, limits and traffic counters.
-
-### Linux policy routing
-
-This example intercepts forwarded LAN traffic arriving on `br-lan`. Choose unused marks, priorities and a routing table. Load the kernel's nftables TPROXY support, start the listeners first and allow marked packets through the input firewall. Adapt exclusions for local networks and services. If Passwall manages interception, configure the equivalent rules there and avoid installing a second set.
-
-```sh
-for family in -4 -6; do
-    ip "$family" route add local default dev lo table 100
-    ip "$family" rule add priority 100 fwmark 0x1/0xffffffff lookup 100
-done
-nft -f - <<'NFT'
-table inet anywhere {
-    chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        iifname != "br-lan" return
-        meta mark & 0xff == 0xff return
-        fib daddr type { local, broadcast, multicast } return
-        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } return
-        ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } return
-        meta l4proto tcp counter tproxy to :12345 meta mark set 0x1 accept
-        meta l4proto udp counter tproxy to :12345 meta mark set 0x1 accept
-    }
-}
-NFT
-```
-
-Keep mark 0x1 through routing and exempt outbound mark 0xff from other capture rules. This example leaves router-originated traffic alone. Remove the example with `nft delete table inet anywhere`, then use `ip -4` and `ip -6` to delete the matching rule and local route.
 
 Direct TCP and raw TCP directions of VLESS Vision use nonblocking pipes and `splice` where available on Linux. The relay drains any buffered prefix first and falls back to buffered copies on unsupported systems. Compare deltas of `splicedBytes` with `uploadedBytes` and `downloadedBytes` in an isolated transfer. The splice counter includes both directions. Framed traffic and TUN packets never contribute to it.
 
-On a Linux test host, run the regular tests with `cargo test -p anywhere-platform`. Run [the privileged TPROXY test](crates/platform/tests/tproxy.sh) as root with the path to the `anywhere-tun` **test executable** as its argument. It needs unshare, ip and nft and creates a temporary network namespace.
+On a Linux test host, run the regular tests with `cargo test -p anywhere-platform`.
 
 ## Linux TUN and configuration
 

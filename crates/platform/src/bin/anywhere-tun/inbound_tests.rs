@@ -4,23 +4,19 @@ use super::Files;
 fn listener_arguments() {
     let parse =
         |args: &str| Files::parse(args.split_whitespace().map(Into::into)).map(Option::unwrap);
-    let options = parse("--direct --socks 1080 --socks-auth user:p:a --tproxy 12345").unwrap();
+    let options = parse("--direct --socks 1080 --socks-auth user:p:a").unwrap();
     assert!(!options.use_tun());
     assert_eq!(options.socks.unwrap(), "127.0.0.1:1080".parse().unwrap());
-    assert_eq!(
-        options.router.tproxy.unwrap(),
-        "[::]:12345".parse().unwrap()
-    );
     for args in [
         "--direct",
-        "--direct --stdin-tun --tproxy 1234",
-        "--direct --tun tun0 --socks [::1]:1080 --tproxy 127.0.0.1:1234",
+        "--direct --stdin-tun --socks 1234",
+        "--direct --tun tun0 --socks [::1]:1080",
     ] {
         assert!(parse(args).unwrap().use_tun());
     }
     for args in [
-        "--tproxy 0",
-        "--tproxy 65536",
+        "--socks 0",
+        "--socks 65536",
         "--socks abc",
         "--socks 1 --socks 2",
         "--socks-auth a:b",
@@ -47,7 +43,7 @@ mod linux {
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::time::timeout;
 
-    use super::super::{socks, tproxy};
+    use super::super::socks;
 
     async fn mock_proxy() -> (TunDevice, TcpListener, UdpSocket) {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -197,53 +193,6 @@ mod linux {
             while device.stats().await.unwrap().udp_flows != 0 {
                 tokio::task::yield_now().await;
             }
-            device.shutdown().await.unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
-    // The companion script installs rules in a new network namespace. No echo server
-    // listens at the original destination. Verify the address on the proxy wire.
-    #[tokio::test]
-    #[ignore = "run tests/tproxy.sh in a disposable Linux network namespace"]
-    async fn nft_tproxy_tcp_udp_dual_stack() {
-        timeout(Duration::from_secs(10), async {
-            let (device, tcp, udp) = mock_proxy().await;
-            let (listener, socket) = tproxy::bind("[::]:25380".parse().unwrap()).unwrap();
-            let task = tokio::spawn(tproxy::serve(listener, socket, device.sockets(), Some(255)));
-            for ip in ["127.0.0.1", "::1"] {
-                let address = (ip, 25381);
-                let header = socks_address::encode(ip, 25381).unwrap();
-                let mut client = TcpStream::connect(address).await.unwrap();
-                client.write_all(b"tcp").await.unwrap();
-                let (mut peer, _) = tcp.accept().await.unwrap();
-                let mut data = vec![0; header.len() + 3];
-                peer.read_exact(&mut data).await.unwrap();
-                assert_eq!(data, [&header[..], b"tcp"].concat());
-                peer.write_all(b"reply").await.unwrap();
-                exchange(&mut client, b"", b"reply").await;
-
-                let client = UdpSocket::bind((ip, 0)).await.unwrap();
-                client.connect(address).await.unwrap();
-                let mut buffer = [0; 512];
-                let mut last = None;
-                for payload in [b"one", b"two"] {
-                    client.send(payload).await.unwrap();
-                    let (n, source) = udp.recv_from(&mut buffer).await.unwrap();
-                    if let Some(previous) = last {
-                        assert_eq!(previous, source);
-                    }
-                    last = Some(source);
-                    assert_eq!(&buffer[..n], [&header[..], payload].concat());
-                    udp.send_to(&buffer[..n], source).await.unwrap();
-                    let (n, from) = client.recv_from(&mut buffer).await.unwrap();
-                    assert_eq!(from, client.peer_addr().unwrap());
-                    assert_eq!(&buffer[..n], payload);
-                }
-            }
-            assert_eq!(device.stats().await.unwrap().udp_flows, 2);
-            task.abort();
             device.shutdown().await.unwrap();
         })
         .await
