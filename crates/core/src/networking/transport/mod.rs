@@ -26,6 +26,7 @@ pub use metrics::{
 };
 pub use path_ledger::abandon_stranded;
 pub use tcp_transport::TcpTransport;
+pub(crate) use tcp_transport::record_read_limit;
 pub use udp_transport::{UdpDiagnostics, UdpSourcePort, UdpTransport};
 
 use std::io;

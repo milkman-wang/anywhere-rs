@@ -10,16 +10,20 @@ description = "TUN device driver and Linux entry point for Anywhere"
 [dependencies]
 anywhere-core.workspace = true
 anywhere-engine.workspace = true
+bytes = "1"
 rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["net", "socket", "uio"] }
-socket2 = { version = "0.6", features = ["all"] }
 
 # Only the Linux CLI opts into unsafe TUN ioctls. The library forbids unsafe code.
 [lints.rust]

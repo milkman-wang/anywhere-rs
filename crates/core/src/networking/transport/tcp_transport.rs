@@ -579,8 +579,7 @@ fn open(dialer: &Dialer, address: SocketAddr) -> io::Result<(TcpStream, bool)> {
 
 // Leave room to finish a partial record after reading across boundaries.
 // In that tail, stop at the current boundary. Earlier slices may still be queued for retransmission.
-#[cfg(any(target_os = "linux", test))]
-fn record_read_limit(buffer: &mut BytesMut, needed: usize, reserve: usize) -> usize {
+pub(crate) fn record_read_limit(buffer: &mut BytesMut, needed: usize, reserve: usize) -> usize {
     debug_assert!(buffer.len() < needed && needed <= reserve.max(1));
     // SS2022 permits full 16-bit lengths. Reserve another 64 KiB to avoid
     // a short read for a split record after almost every full read.

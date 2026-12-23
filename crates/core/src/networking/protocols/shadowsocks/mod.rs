@@ -5,6 +5,8 @@ mod configuration;
 mod connection;
 mod key_derivation;
 mod protocol;
+mod server;
+mod server_udp;
 mod shadowsocks2022;
 mod udp;
 
@@ -14,6 +16,11 @@ pub use client::ShadowsocksClient;
 pub use configuration::ShadowsocksConfiguration;
 pub use connection::{ShadowsocksConnection, open};
 pub use protocol::{UdpPacket, build_address_header, decode_udp_packet};
+pub use server::{
+    ShadowsocksRequest, ShadowsocksServer, ShadowsocksServerConfiguration, ShadowsocksServerReader,
+    ShadowsocksServerUser, ShadowsocksServerWriter,
+};
+pub use server_udp::{ShadowsocksUdpSealer, ShadowsocksUdpServer};
 pub use shadowsocks2022::Shadowsocks2022Connection;
 pub use udp::{ShadowsocksUdpCodec, ShadowsocksUdpMode};
 

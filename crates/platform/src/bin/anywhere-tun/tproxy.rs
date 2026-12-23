@@ -105,9 +105,9 @@ fn receive(
     Ok(None)
 }
 
-// A connection made directly to the listener has no intercepted destination.
+// A connection made directly to the TPROXY listener has no intercepted destination.
 // In direct mode forwarding it back to ourselves would create a loop.
-fn is_listener(bound: SocketAddr, target: SocketAddr) -> bool {
+pub(super) fn is_listener(bound: SocketAddr, target: SocketAddr) -> bool {
     if bound.port() != target.port() {
         return false;
     }
