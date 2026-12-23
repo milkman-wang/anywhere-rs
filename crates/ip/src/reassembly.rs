@@ -7,6 +7,8 @@ use crate::wire::{
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MEMORY_LIMIT: usize = 1024 * 1024;
+/// Also bounds the work for each fragment.
+const PARTIAL_LIMIT: usize = 256;
 /// Charged for each fragment so that tiny ones cannot exceed the limit through bookkeeping.
 const OVERHEAD: usize = 64;
 
@@ -74,7 +76,8 @@ impl Reassembler {
             .partition_point(|(offset, _)| *offset < fragment.offset);
         if let Some((offset, piece)) = partial.pieces.get(position)
             && *offset == fragment.offset
-            && piece.len() == fragment.payload.len()
+            && piece[..] == *fragment.payload
+            && (partial.total == Some(end)) != fragment.more
         {
             return None;
         }
@@ -116,7 +119,7 @@ impl Reassembler {
                 .remove(&fragment.key)
                 .map(|partial| assemble(&fragment.key, &partial));
         }
-        while self.memory > MEMORY_LIMIT {
+        while self.memory > MEMORY_LIMIT || self.partials.len() > PARTIAL_LIMIT {
             let oldest = self
                 .partials
                 .iter()
@@ -261,6 +264,12 @@ mod tests {
         assert!(insert(&mut reassembler, &overlap, 0).is_none());
         assert_eq!((reassembler.memory, reassembler.partials.len()), (0, 0));
 
+        let mut conflict = pieces[0].to_vec();
+        conflict[100] ^= 1;
+        assert!(insert(&mut reassembler, &pieces[0], 0).is_none());
+        assert!(insert(&mut reassembler, &conflict, 0).is_none());
+        assert!(reassembler.partials.is_empty());
+
         assert!(insert(&mut reassembler, &pieces[0], 0).is_none());
         assert!(insert(&mut reassembler, &pieces[1], 0).is_none());
         assert!(insert(&mut reassembler, &pieces[2], 31).is_none());
@@ -276,6 +285,11 @@ mod tests {
                 assert!(insert(&mut reassembler, piece, 0).is_none());
                 assert!(reassembler.memory <= MEMORY_LIMIT);
             }
+        }
+        for _ in 0..1000 {
+            let (_, pieces) = fragments(4000, 1492);
+            assert!(insert(&mut reassembler, &pieces[0], 0).is_none());
+            assert!(reassembler.partials.len() <= PARTIAL_LIMIT);
         }
         let charged: usize = reassembler.partials.values().map(|p| p.memory).sum();
         assert_eq!(charged, reassembler.memory);

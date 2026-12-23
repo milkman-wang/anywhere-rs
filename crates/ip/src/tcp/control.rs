@@ -244,6 +244,11 @@ impl ControlBlock {
         block
     }
 
+    pub(crate) fn limit_segments(&mut self, limit: usize) {
+        self.max_segment_size = usize::from(self.max_segment_size).min(limit) as u16;
+        self.mss = self.mss.min(self.max_segment_size);
+    }
+
     pub(crate) fn control_congestion(&mut self, queue: Arc<SendQueue>) {
         self.congestion = Some(Box::new(Congestion::new(usize::from(self.mss))));
         self.queue = Some(queue);
@@ -1809,6 +1814,15 @@ mod tests {
         core.input(&ack, &[], &[], None);
         core.effects.clear();
         (core, ack)
+    }
+
+    #[test]
+    fn segments_fit_a_smaller_interface_than_the_peer_announces() {
+        let (mut core, _) = established(true, 1440);
+        core.limit_segments(1432);
+        assert_eq!((core.mss, core.max_segment_size), (1432, 1432));
+        core.parse_options(&[2, 4, 5, 160]);
+        assert_eq!(core.mss, 1432);
     }
 
     #[test]

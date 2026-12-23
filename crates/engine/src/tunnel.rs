@@ -91,7 +91,7 @@ impl Tunnel {
             ingress: watch::channel(None).0,
         };
         let config = tunnel.adopt_synthetic_pool(config);
-        output.set_ipv6_mtu(config.ipv6_mtu);
+        output.set_ipv6_mtu(config.stack.ipv6_mtu);
         output.journal.configure(config.flow_log_capacity);
         output
             .metrics
@@ -232,7 +232,7 @@ impl Tunnel {
             output_capacity: run.config.output_capacity,
             ..config
         };
-        self.output.set_ipv6_mtu(config.ipv6_mtu);
+        self.output.set_ipv6_mtu(config.stack.ipv6_mtu);
         self.output.journal.configure(config.flow_log_capacity);
         self.output
             .metrics
@@ -253,7 +253,7 @@ impl Tunnel {
         let output = self.output.next();
         let replacement = Run::start(dialer.clone(), config, output.clone(), run.stack.is_some())?;
         output.reset(capacity);
-        output.set_ipv6_mtu(replacement.config.ipv6_mtu);
+        output.set_ipv6_mtu(replacement.config.stack.ipv6_mtu);
         output
             .metrics
             .set_default_server(replacement.config.router.default_proxy_id());

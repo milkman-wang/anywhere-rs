@@ -125,10 +125,14 @@ impl Stack {
     }
 
     pub fn input(&self, packet: &[u8]) {
+        self.dispatch(decode(packet));
+    }
+
+    fn dispatch(&self, packet: Decoded<'_>) {
         let Some(generation) = self.shared.live_generation() else {
             return;
         };
-        match decode(packet) {
+        match packet {
             Decoded::Segment(segment) => self
                 .shared
                 .deliver_group(slice::from_ref(&segment), generation),
@@ -142,9 +146,12 @@ impl Stack {
     fn input_fragment(&self, fragment: &Fragment<'_>) {
         let now = self.shared.clock.elapsed();
         let packet = lock(&self.shared.reassembler).insert(fragment, now);
-        // Whole packets carry no fragment header, so this does not nest further.
         if let Some(packet) = packet {
-            self.input(&packet);
+            let decoded = decode(&packet);
+            // A fragment within a fragment would recurse.
+            if !matches!(decoded, Decoded::Fragment(_)) {
+                self.dispatch(decoded);
+            }
         }
     }
 
@@ -347,6 +354,10 @@ impl Shared {
 
     pub(crate) fn growth(&self) -> Arc<Growth> {
         Arc::clone(&self.growth)
+    }
+
+    pub(crate) fn ipv6_mtu(&self) -> usize {
+        self.config.ipv6_mtu
     }
 
     pub(crate) fn controls_congestion(&self) -> bool {

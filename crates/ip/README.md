@@ -106,6 +106,7 @@ local host on the other side of the TUN device.
 - Fragments are joined before anything else sees them. Pieces wait up to 30 seconds and take up to
   1 MiB in total. A packet with overlapping pieces is dropped.
 - `OutboundPacket::ipv6_fragments(mtu)` splits an IPv6 packet that exceeds the MTU of the interface.
+  `Config::ipv6_mtu` limits TCP segments the same way when a peer announces more.
 - IPv4 packets with options, and packets from or to unspecified, broadcast, multicast or
   loopback addresses, are dropped.
 

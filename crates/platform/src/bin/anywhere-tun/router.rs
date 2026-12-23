@@ -158,7 +158,7 @@ impl Options {
         config.udp_buffer_budget = 16 * 1024 * 1024;
         // A LAN can have a smaller IPv6 MTU than the interface, for example behind PPPoE.
         if let Some(mtu) = self.tun.as_deref().and_then(ipv6_mtu) {
-            config.ipv6_mtu = mtu;
+            config.stack.ipv6_mtu = mtu;
         }
         if self.no_dns_intercept {
             config.dns = None;

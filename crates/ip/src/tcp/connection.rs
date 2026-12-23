@@ -17,8 +17,16 @@ use super::{
     tuning::{QUEUE_LIMIT, RECEIVE_SEAL_DELAY, SYN_RECEIVED_TIMEOUT, TIME_WAIT_TIMEOUT},
 };
 use crate::{
-    clock::TickClock, decode::InboundSegment, error::ConnectionError, handler::Verdict,
-    packet::OutboundPacket, stack::Shared, wire::tcp::Flags,
+    clock::TickClock,
+    decode::InboundSegment,
+    error::ConnectionError,
+    handler::Verdict,
+    packet::OutboundPacket,
+    stack::Shared,
+    wire::{
+        ipv6,
+        tcp::{self, Flags},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +160,9 @@ impl Connection {
             stack.delays_acknowledgment(),
             stack.growth(),
         );
+        if segment.key.local.is_ipv6() {
+            core.limit_segments(stack.ipv6_mtu() - ipv6::HEADER_LEN - tcp::HEADER_LEN);
+        }
         let controlled = stack.controls_congestion();
         Arc::new_cyclic(|connection| {
             if controlled {

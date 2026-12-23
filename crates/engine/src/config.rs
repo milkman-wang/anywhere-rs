@@ -151,8 +151,6 @@ pub struct TunnelConfig {
     pub max_udp_flows: usize,
     pub udp_buffer_budget: usize,
     pub output_capacity: usize,
-    /// Longer IPv6 packets to the device leave as fragments, since routers do not split them.
-    pub ipv6_mtu: usize,
     pub handshake_timeout: Duration,
     pub tcp_idle_timeout: Duration,
     pub udp_idle_timeout: Duration,
@@ -196,7 +194,6 @@ impl Default for TunnelConfig {
             max_udp_flows: 1024,
             udp_buffer_budget: 128 * 1024 * 1024,
             output_capacity: 4096,
-            ipv6_mtu: 1500,
             handshake_timeout: Duration::from_secs(10),
             tcp_idle_timeout: Duration::from_secs(7440),
             udp_idle_timeout: Duration::from_secs(30),
@@ -214,7 +211,6 @@ impl fmt::Debug for TunnelConfig {
             .field("max_udp_flows", &self.max_udp_flows)
             .field("udp_buffer_budget", &self.udp_buffer_budget)
             .field("output_capacity", &self.output_capacity)
-            .field("ipv6_mtu", &self.ipv6_mtu)
             .finish_non_exhaustive()
     }
 }
