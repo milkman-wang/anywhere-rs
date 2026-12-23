@@ -1,6 +1,10 @@
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod linux;
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[path = "madvise.rs"]
+#[allow(unsafe_code, reason = "The allocator calls this C function")]
+mod madvise;
 #[cfg(any(target_os = "linux", test))]
 #[path = "router.rs"]
 mod router;
