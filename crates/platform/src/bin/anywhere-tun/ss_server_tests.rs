@@ -477,6 +477,18 @@ async fn udp_sessions_follow_the_client_and_ignore_replays() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transparent_replies_can_share_the_port() {
+    let server = bind_udp("0.0.0.0:0".parse().unwrap(), None).unwrap();
+    let port = server.local_addr().unwrap().port();
+    assert!(bind_udp(([0; 4], port).into(), None).is_err());
+    let reply = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    reply.set_reuse_address(true).unwrap();
+    let address: SocketAddr = ([127, 0, 0, 1], port).into();
+    reply.bind(&address.into()).unwrap();
+}
+
 #[test]
 fn configuration_file() {
     let path = std::env::temp_dir().join(format!("anywhere-ss-{}.json", std::process::id()));

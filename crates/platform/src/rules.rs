@@ -89,7 +89,7 @@ fn ending(pattern: &str) -> String {
         return String::new();
     }
     let mut literal = Vec::new();
-    while let Some(b) = rest.bytes().next_back() {
+    while let Some(b) = rest.bytes().next_back().filter(u8::is_ascii) {
         let escaped = rest[..rest.len() - 1].ends_with('\\');
         match b {
             b'.' if escaped => rest = &rest[..rest.len() - 2],
@@ -345,11 +345,22 @@ fn addresses(
     Ok((!values.is_empty()).then_some(set))
 }
 
+fn networks(value: &str) -> io::Result<(bool, bool)> {
+    let (mut tcp, mut udp) = (false, false);
+    for name in value.split(',') {
+        match name.trim() {
+            "tcp" => tcp = true,
+            "udp" => udp = true,
+            name => return Err(invalid(format!("unknown network {name:?}"))),
+        }
+    }
+    Ok((tcp, udp))
+}
+
 fn ports(value: &str) -> io::Result<Vec<RangeInclusive<u16>>> {
     value
         .split(',')
         .map(str::trim)
-        .filter(|part| !part.is_empty())
         .map(|part| {
             let (first, last) = part.split_once(['-', ':']).unwrap_or((part, part));
             match (first.trim().parse(), last.trim().parse()) {
@@ -387,6 +398,11 @@ impl RuleList {
                 (tag, Route::Proxy(Arc::new(proxy)))
             })
             .collect();
+        for reserved in ["direct", "block", "default"] {
+            if outbounds.contains_key(reserved) {
+                return Err(invalid(format!("outbound {reserved:?} is built in")));
+            }
+        }
         let mut wanted = Wanted::default();
         let mut rules = Vec::with_capacity(file.rules.len());
         for (index, entry) in file.rules.into_iter().enumerate() {
@@ -401,6 +417,7 @@ impl RuleList {
                     .ok_or_else(|| context(invalid(format!("unknown outbound {tag:?}"))))?,
             };
             let network = entry.network.as_deref().unwrap_or("tcp,udp");
+            let (tcp, udp) = networks(network).map_err(context)?;
             let mut domains = Domains::default();
             for value in &entry.domain {
                 let (kind, value) = match value.split_once(':') {
@@ -431,8 +448,8 @@ impl RuleList {
             rules.push(Rule {
                 name: entry.name.as_str().into(),
                 outbound,
-                tcp: network.split(',').any(|n| n.trim() == "tcp"),
-                udp: network.split(',').any(|n| n.trim() == "udp"),
+                tcp,
+                udp,
                 source: addresses(&entry.source, index, Set::Source, &mut wanted)
                     .map_err(context)?,
                 ip: addresses(&entry.ip, index, Set::Ip, &mut wanted).map_err(context)?,
@@ -850,6 +867,8 @@ mod tests {
             (r"\x63om$", ""),
             (r"[a-z]$", ""),
             (r"\.com", ""),
+            (r"^café$", ""),
+            (r"^é\.com$", ".com"),
         ] {
             assert_eq!(ending(pattern), expected, "{pattern}");
         }
@@ -879,6 +898,8 @@ mod tests {
             ),
             (r#"{"name":"a","outbound":"jp","domain":["regexp:("]}"#, "("),
             (r#"{"name":"a","outbound":"jp","colour":1}"#, "colour"),
+            (r#"{"name":"a","outbound":"jp","network":"tcp,upd"}"#, "upd"),
+            (r#"{"name":"a","outbound":"jp","port":" "}"#, "invalid port"),
         ] {
             let error = files.load("AsIs", rule).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");

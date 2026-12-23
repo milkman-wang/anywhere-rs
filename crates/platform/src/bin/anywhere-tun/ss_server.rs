@@ -75,6 +75,9 @@ pub(super) fn bind_udp(address: SocketAddr, mark: Option<u32>) -> io::Result<Udp
     #[cfg(target_os = "linux")]
     packet_info::enable(&udp, address)?;
     udp.bind(&address.into())?;
+    // Only after binding, so a second server still fails. TPROXY replies need to bind
+    // foreign addresses with this port.
+    udp.set_reuse_address(true)?;
     UdpSocket::from_std(udp.into())
 }
 

@@ -2,13 +2,14 @@ use std::time::Duration;
 
 use anywhere_core::networking::dns::normalized_host;
 use anywhere_quic::{ConnectionId, InitialPeek};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 use crate::socket::Inbound;
 
 pub(crate) const LIMIT: usize = 8192;
+pub(crate) const DEADLINE: Duration = Duration::from_millis(500);
 // Protocols where the server speaks first wait this long for nothing.
-pub(crate) const DEADLINE: Duration = Duration::from_millis(200);
+const SILENCE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protocol {
@@ -37,26 +38,25 @@ impl Detection {
 }
 
 pub(crate) async fn tcp(stream: &Inbound, seed: &mut Vec<u8>) -> Detection {
-    timeout(DEADLINE, async {
-        let mut buffer = bytes::BytesMut::new();
-        while let Ok(Some(bytes)) = stream.receive(&mut buffer).await {
-            if seed.is_empty() {
-                *seed = bytes.into();
-            } else {
-                seed.extend(bytes);
-            }
-            let probe = &seed[..seed.len().min(LIMIT)];
-            if let Some(result) = inspect(probe) {
-                return result;
-            }
-            if seed.len() >= LIMIT {
-                break;
-            }
+    let start = Instant::now();
+    let mut buffer = bytes::BytesMut::new();
+    let mut limit = SILENCE;
+    while let Ok(Ok(Some(bytes))) = timeout_at(start + limit, stream.receive(&mut buffer)).await {
+        limit = DEADLINE;
+        if seed.is_empty() {
+            *seed = bytes.into();
+        } else {
+            seed.extend(bytes);
         }
-        Detection::new(Protocol::Tcp)
-    })
-    .await
-    .unwrap_or_else(|_| Detection::new(Protocol::Tcp))
+        let probe = &seed[..seed.len().min(LIMIT)];
+        if let Some(result) = inspect(probe) {
+            return result;
+        }
+        if seed.len() >= LIMIT {
+            break;
+        }
+    }
+    Detection::new(Protocol::Tcp)
 }
 
 fn inspect(mut bytes: &[u8]) -> Option<Detection> {
