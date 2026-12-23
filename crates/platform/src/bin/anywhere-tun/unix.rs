@@ -10,6 +10,8 @@ mod madvise;
 mod router;
 #[path = "socks.rs"]
 mod socks;
+#[path = "ss_server.rs"]
+mod ss_server;
 #[cfg(target_os = "linux")]
 #[path = "tproxy.rs"]
 mod tproxy;
@@ -38,6 +40,8 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
     --stdin-tun                   Include stdin TUN alongside socket listeners
     --socks [ADDR:]PORT           SOCKS5 CONNECT and UDP ASSOCIATE (default 127.0.0.1)
     --socks-auth USER:PASS        Require username/password authentication
+    --ss-server FILE              Shadowsocks 2022 TCP/UDP server, configured in JSON:
+                                  listen, method, password, users, tcp, udp
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
     --rules reads ordered JSON rules with their outbounds, geosite and geoip (see README).
     Configure routes and exclude outbound sockets before starting.
@@ -61,6 +65,7 @@ struct Files {
     router: router::Options,
     socks: Option<SocketAddr>,
     auth: Option<Arc<socks::Credentials>>,
+    ss_server: Option<PathBuf>,
     stdin_tun: bool,
     proxy: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -84,7 +89,7 @@ impl Files {
         if self.router.tun.is_some() || self.router.tproxy.is_some() {
             return self.router.tun.is_some() || self.stdin_tun;
         }
-        self.stdin_tun || self.socks.is_none()
+        self.stdin_tun || (self.socks.is_none() && self.ss_server.is_none())
     }
 
     fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Option<Self>> {
@@ -122,6 +127,7 @@ impl Files {
                 }
                 #[cfg(any(target_os = "linux", test))]
                 Some(option) if files.router.parse(option, &mut args)? => continue,
+                Some("--ss-server") => &mut files.ss_server,
                 Some("--proxy") => &mut files.proxy,
                 Some("--settings") => &mut files.settings,
                 Some("--network") => &mut files.network,
@@ -143,6 +149,10 @@ impl Files {
         #[cfg(any(target_os = "linux", test))]
         files.router.validate(&files)?;
         Ok(Some(files))
+    }
+
+    fn load_ss_server(&self) -> io::Result<Option<ss_server::Loaded>> {
+        self.ss_server.as_deref().map(ss_server::load).transpose()
     }
 
     fn load(&self) -> io::Result<(TunnelProfile, TunnelConfig)> {
@@ -197,6 +207,7 @@ pub(super) fn main() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if files.router.check {
         let (profile, _) = files.load()?;
+        files.load_ss_server()?;
         println!("{}", router::summary(&profile));
         return Ok(());
     }
@@ -225,6 +236,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     let mut report = signal(SignalKind::user_defined1())?;
     let mut network = signal(SignalKind::user_defined2())?;
     let (mut profile, config) = files.load()?;
+    let ss_server = files.load_ss_server()?;
     #[cfg(target_os = "linux")]
     let platform = linux::RouterPlatform::new(files.router.fwmark)?;
     #[cfg(not(target_os = "linux"))]
@@ -262,6 +274,35 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
             device.sockets().with_origin(Origin::Socks),
             files.auth.clone(),
         ));
+    }
+    if let Some((config, server)) = ss_server {
+        #[cfg(target_os = "linux")]
+        let mark = files.router.fwmark;
+        #[cfg(not(target_os = "linux"))]
+        let mark = None;
+        let address = config.listen;
+        let failed = |e: io::Error| {
+            io::Error::new(
+                e.kind(),
+                format!("Cannot bind Shadowsocks on {address}: {e}"),
+            )
+        };
+        if config.tcp {
+            let tcp = ss_server::bind_tcp(address, mark).map_err(failed)?;
+            listeners.spawn(ss_server::serve_tcp(
+                tcp,
+                server.clone(),
+                device.sockets().with_origin(Origin::Server),
+            ));
+        }
+        if config.udp {
+            let udp = ss_server::bind_udp(address, mark).map_err(failed)?;
+            listeners.spawn(ss_server::serve_udp(
+                udp,
+                server,
+                device.sockets().with_origin(Origin::Server),
+            ));
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(address) = files.router.tproxy {

@@ -135,7 +135,7 @@ async fn handshake(
     Ok(Some((command, target)))
 }
 
-fn destination(kind: u8, address: &[u8], port: u16) -> Option<Destination> {
+pub(super) fn destination(kind: u8, address: &[u8], port: u16) -> Option<Destination> {
     let ip = match kind {
         ATYP_IPV4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(address).ok()?)),
         ATYP_IPV6 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(address).ok()?)),
@@ -156,24 +156,11 @@ fn destination(kind: u8, address: &[u8], port: u16) -> Option<Destination> {
 }
 
 fn datagram(packet: &[u8]) -> Option<(Destination, &[u8])> {
-    let [0, 0, 0, kind, rest @ ..] = packet else {
-        return None;
-    };
-    let (len, rest) = match *kind {
-        ATYP_IPV4 => (4, rest),
-        ATYP_IPV6 => (16, rest),
-        ATYP_DOMAIN => {
-            let (&len, rest) = rest.split_first()?;
-            (usize::from(len), rest)
-        }
-        _ => return None,
-    };
-    let (address, rest) = rest.split_at_checked(len)?;
-    let (port, payload) = rest.split_first_chunk::<2>()?;
-    Some((
-        destination(*kind, address, u16::from_be_bytes(*port))?,
-        payload,
-    ))
+    let (address, payload) = packet
+        .strip_prefix(&[0; 3])
+        .and_then(socks_address::split)
+        .map(|(kind, host, port, payload)| (destination(kind, host, port), payload))?;
+    Some((address?, payload))
 }
 
 fn failure(code: u8) -> [u8; 10] {

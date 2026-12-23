@@ -133,6 +133,7 @@ impl Options {
                 &files.network,
                 &files.routing,
                 &files.rules,
+                &files.ss_server,
             ]
             .into_iter()
             .flatten()

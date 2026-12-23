@@ -1056,7 +1056,7 @@ impl Relay {
                 };
                 let stream = match stream {
                     Inbound::Socket(s) => {
-                        if crate::copy::write(&s.stream, &data).await.is_err() {
+                        if s.write(&data).await.is_err() {
                             return false;
                         }
                         self.output
@@ -1186,7 +1186,12 @@ impl Relay {
         };
         tokio::select! {
             () = tcp.cancelled() => false,
-            result = crate::copy::copy(source,destination,progress) => result.is_ok() && crate::copy::finish(destination),
+            result = async {
+                match &local.sealed {
+                    None => crate::copy::copy(source, destination, progress).await,
+                    Some(sealed) => sealed.copy(direction, source, destination, progress).await,
+                }
+            } => result.is_ok() && crate::copy::finish(destination),
         }
     }
 

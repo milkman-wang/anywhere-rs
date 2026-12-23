@@ -39,13 +39,18 @@ impl ChunkCipher {
     }
 
     pub(super) fn seal_tail(&mut self, output: &mut Vec<u8>, start: usize) -> Result<()> {
+        let tag = self.seal_in_place(&mut output[start..])?;
+        output.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    pub(super) fn seal_in_place(&mut self, data: &mut [u8]) -> Result<[u8; TAG_LEN]> {
         let mut tag = [0u8; TAG_LEN];
         self.aead
-            .seal_in_place(&self.nonce, &[], &mut output[start..], &mut tag)
+            .seal_in_place(&self.nonce, &[], data, &mut tag)
             .map_err(|_| cipher_error(CipherError::EncryptionFailed))?;
-        output.extend_from_slice(&tag);
         self.advance();
-        Ok(())
+        Ok(tag)
     }
 
     pub(super) fn open_append(&mut self, sealed: &[u8], output: &mut Vec<u8>) -> Result<usize> {

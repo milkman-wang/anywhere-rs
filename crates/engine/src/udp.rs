@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout};
 use crate::journal::{Meter, now};
 use crate::relay::{Action, Connection, PRESSURE_LOG_INTERVAL, Plan, Relay, Target, Throttle};
 use crate::sniff::{self, QuicProbe};
-use crate::socket::{Destination, ReturnPath};
+use crate::socket::{Destination, Reply, ReturnPath};
 use crate::throughput_test::{THROUGHPUT_TEST_HOST, ThroughputTest};
 use crate::{Flow, FlowState, OutboundPacket, Protocol, Route, TunnelConfig};
 
@@ -547,11 +547,11 @@ impl UdpPlane {
             Packet::Socket {
                 route, destination, ..
             } => {
-                let Ok((socket, prefix)) = (route.open)(destination) else {
+                let Ok(reply) = (route.open)(destination) else {
                     relay.output.stats.failed.fetch_add(1, Relaxed);
                     return;
                 };
-                (Some((socket, prefix)), Some(route.closed.clone()))
+                (Some(reply), Some(route.closed.clone()))
             }
         };
         let uplink = Arc::new(Uplink {
@@ -644,7 +644,7 @@ impl Entry {
 
 #[derive(Default)]
 struct Uplink {
-    reply: Option<(Arc<tokio::net::UdpSocket>, Vec<u8>)>,
+    reply: Option<Reply>,
     id: std::sync::atomic::AtomicU64,
     queue: Mutex<Queue>,
     ready: Notify,
@@ -977,16 +977,8 @@ async fn forward(
                 }
             }
             for bytes in batch.drain(..) {
-                if let Some((socket, header)) = &queue.reply {
-                    let payload = if header.is_empty() {
-                        &bytes[..]
-                    } else {
-                        framed.clear();
-                        framed.extend_from_slice(header);
-                        framed.extend_from_slice(&bytes);
-                        &framed[..]
-                    };
-                    if socket.send_to(payload, flow.source).await.is_err() {
+                if let Some(reply) = &queue.reply {
+                    if reply.send(&bytes, flow.source, &mut framed).await.is_err() {
                         output.stats.dropped_udp.fetch_add(1, Relaxed);
                         continue;
                     }

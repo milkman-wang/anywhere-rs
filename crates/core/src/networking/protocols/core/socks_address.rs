@@ -23,3 +23,20 @@ pub fn encode(host: &str, port: u16) -> Option<Vec<u8>> {
     header.extend_from_slice(&port.to_be_bytes());
     Some(header)
 }
+
+/// Splits data that starts with an address into its type, host bytes, port and the rest.
+pub fn split(data: &[u8]) -> Option<(u8, &[u8], u16, &[u8])> {
+    let (&kind, rest) = data.split_first()?;
+    let (len, rest) = match kind {
+        ATYP_IPV4 => (4, rest),
+        ATYP_IPV6 => (16, rest),
+        ATYP_DOMAIN => {
+            let (&len, rest) = rest.split_first()?;
+            (usize::from(len), rest)
+        }
+        _ => return None,
+    };
+    let (host, rest) = rest.split_at_checked(len)?;
+    let (port, rest) = rest.split_first_chunk()?;
+    Some((kind, host, u16::from_be_bytes(*port), rest))
+}
