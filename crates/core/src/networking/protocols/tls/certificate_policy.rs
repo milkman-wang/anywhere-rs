@@ -100,7 +100,7 @@ impl CertificatePolicy {
         if self.allow_insecure() {
             return Ok(());
         }
-        let leaf_der = chain.first().ok_or("No server certificates received")?;
+        let leaf_der = chain.first().ok_or("no server certificates received")?;
         if self.is_pinned(leaf_der) {
             return Ok(());
         }
@@ -317,7 +317,7 @@ pub fn verify_chain_against_roots(chain: &[Vec<u8>], roots: &[Vec<u8>]) -> Resul
 fn verify_chain_against_store(chain: &[Vec<u8>], store: &X509Store) -> Result<(), String> {
     let (leaf, rest) = chain
         .split_first()
-        .ok_or("No server certificates received")?;
+        .ok_or("no server certificates received")?;
     let leaf = X509::from_der(leaf).map_err(|error| error.to_string())?;
     let mut intermediates = Stack::new().map_err(|error| error.to_string())?;
     for der in rest {
@@ -338,7 +338,7 @@ fn verify_chain_against_store(chain: &[Vec<u8>], store: &X509Store) -> Result<()
         (true, _) => Ok(()),
         (false, result) => Err(result.map_or_else(
             |error| error.to_string(),
-            |()| "Certificate chain is not trusted".into(),
+            |()| "certificate evaluation failed".into(),
         )),
     }
 }

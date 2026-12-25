@@ -4,14 +4,14 @@ use tokio::sync::Mutex;
 use super::morph::MorphStream;
 use super::protocol::{self, EXPORTER, Request, Target};
 use super::session::Reservation;
-use super::{APPLICATION_PROTOCOL, NowhereConfiguration, closed, violation};
+use super::{APPLICATION_PROTOCOL, NowhereConfiguration, error, unnegotiated, violation};
 use crate::models::ProxyConfiguration;
 use crate::networking::protocols::core::{AnyProxyConnection, ProxyConnection, TunneledTransport};
 use crate::networking::protocols::tls::TlsClient;
 use crate::networking::transport::{
     AnyByteTransport, ByteTransport, DialResolution, Dialer, TcpTransport,
 };
-use crate::{LogScope, Result};
+use crate::{LogScope, ProxyError, Result};
 
 pub(super) async fn connect(
     dialer: &Dialer,
@@ -49,7 +49,7 @@ pub(super) async fn connect(
     .await?;
     if tls.negotiated_alpn() != Some(APPLICATION_PROTOCOL) {
         tls.cancel();
-        return Err(violation("portal did not negotiate nw3"));
+        return Err(unnegotiated());
     }
     let auth = protocol::auth(
         &settings.key,
@@ -57,7 +57,11 @@ pub(super) async fn connect(
         &tls.export_keying_material(EXPORTER, &[], 32),
     )?;
     tls.send(request.frame(&auth)).await?;
-    let pending = protocol::ready(tls.receive().await?.ok_or_else(closed)?)?;
+    let pending = protocol::ready(tls.receive().await?.ok_or_else(|| {
+        error(ProxyError::ConnectionClosed {
+            detail: Some("TLS carrier closed before complete READY".into()),
+        })
+    })?)?;
     open(AnyByteTransport::new(tls), pending, request, None).await
 }
 
@@ -126,7 +130,7 @@ impl ProxyConnection for Stream {
                 None if pending.is_empty() => return Ok(None),
                 None => {
                     self.transport.cancel();
-                    return Err(violation("truncated UDP stream packet"));
+                    return Err(violation("truncated UoT packet"));
                 }
             }
         }

@@ -13,6 +13,20 @@ fn invalid(detail: &str) -> Error {
     })
 }
 
+fn malformed(detail: &str) -> Error {
+    super::super::error(ProxyError::InvalidConfiguration {
+        detail: format!("VLESS encryption (Parse: {detail})"),
+    })
+}
+
+fn unsupported(feature: String) -> Error {
+    error(ProxyError::Unsupported { feature })
+}
+
+fn invalid_segment(segment: &str) -> Error {
+    unsupported(format!("invalid padding segment \"{segment}\""))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum XorMode {
     Native,
@@ -27,12 +41,13 @@ pub(super) enum Relay {
 
 impl Relay {
     fn parse(text: &str) -> Result<Self> {
+        let invalid_key = || malformed(&format!("invalid publicKey {text}"));
         if !matches!(text.len(), 43 | 44 | 1579 | 1580) {
-            return Err(invalid("invalid VLESS encryption public key length"));
+            return Err(invalid_key());
         }
         let bytes = base64::decode_url(text)
             .filter(|bytes| base64::encode_url(bytes) == text.trim_end_matches('='))
-            .ok_or_else(|| invalid("invalid VLESS encryption public key encoding"))?;
+            .ok_or_else(invalid_key)?;
         if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
             return Ok(Self::X25519(key));
         }
@@ -63,13 +78,13 @@ impl Range {
             values
                 .next()
                 .and_then(|v| v.parse::<u32>().ok())
-                .ok_or_else(|| invalid("invalid VLESS padding value"))
+                .ok_or_else(|| invalid_segment(segment))
         };
         let probability = next()?;
         let low = next()?;
         let high = next()?;
         if values.next().is_some() || high < low || probability > 100 || high > 65_553 {
-            return Err(invalid("invalid VLESS padding range"));
+            return Err(invalid_segment(segment));
         }
         Ok(Self {
             probability,
@@ -108,18 +123,20 @@ impl Encryption {
     pub fn new(text: &str) -> Result<Self> {
         let mut fields = text.split('.');
         if fields.next() != Some("mlkem768x25519plus") {
-            return Err(invalid("unsupported VLESS encryption scheme"));
+            return Err(malformed("unsupported scheme"));
         }
         let mode = match fields.next() {
             Some("native") => XorMode::Native,
             Some("xorpub") => XorMode::XorPub,
             Some("random") => XorMode::Random,
-            _ => return Err(invalid("invalid VLESS encryption XOR mode")),
+            Some(value) => return Err(malformed(&format!("invalid xorMode {value}"))),
+            None => return Err(malformed("required fields missing")),
         };
         let zero_rtt = match fields.next() {
             Some("0rtt") => true,
             Some("1rtt") => false,
-            _ => return Err(invalid("invalid VLESS encryption RTT mode")),
+            Some(value) => return Err(malformed(&format!("invalid rttMode {value}"))),
+            None => return Err(malformed("required fields missing")),
         };
         let mut relays = Vec::new();
         let mut padding = Vec::new();
@@ -136,19 +153,27 @@ impl Encryption {
                 }
                 let spec = Range::parse(segment)?;
                 if padding.is_empty() && (spec.probability != 100 || spec.low < 35) {
-                    return Err(invalid("initial VLESS padding must be at least 35 bytes"));
+                    return Err(unsupported(
+                        "first padding length must be at least 35".into(),
+                    ));
                 }
                 if padding.len().is_multiple_of(2) {
                     total += spec.high;
                     if total > 65_553 {
-                        return Err(invalid("VLESS padding exceeds frame limit"));
+                        return Err(unsupported(
+                            "total padding length must not exceed 65553".into(),
+                        ));
                     }
                 }
                 padding.push(spec);
             }
         }
         if relays.is_empty() {
-            return Err(invalid("missing VLESS encryption public key"));
+            return Err(malformed(if padding.is_empty() {
+                "required fields missing"
+            } else {
+                "no public keys"
+            }));
         }
         if padding.is_empty() {
             padding.extend([

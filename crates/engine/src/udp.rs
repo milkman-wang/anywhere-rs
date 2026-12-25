@@ -891,6 +891,11 @@ async fn forward(
         }
         _ => None,
     };
+    let closed_by_proxy = || {
+        if meter.unanswered().is_some() {
+            relay.warn_unanswered(LogScope::UDP, &endpoint, meter);
+        }
+    };
     let upload = async {
         let mut batch = Vec::new();
         let mut payloads = Vec::new();
@@ -932,7 +937,10 @@ async fn forward(
                     continue;
                 }
             } else if let Err(error) = remote.send_datagram(data.packet.payload()).await {
-                relay.report_failure(LogScope::UDP, "Send failed", &endpoint, &error, meter);
+                relay.report_broken(LogScope::UDP, "Send failed", &endpoint, &error, meter);
+                if error.root().is_peer_close() {
+                    closed_by_proxy();
+                }
                 return;
             }
             output.stats.uploaded.fetch_add(size as u64, Relaxed);
@@ -957,15 +965,21 @@ async fn forward(
                     .await;
                 meter.diagnostics(socket.diagnostics());
                 if let Err(error) = result {
-                    relay.report_failure(LogScope::UDP, "Receive failed", &endpoint, &error, meter);
+                    relay.report_broken(LogScope::UDP, "Receive failed", &endpoint, &error, meter);
                     return FlowState::RelayError;
                 }
             } else {
                 match remote.receive().await {
                     Ok(Some(data)) => batch.push(data),
-                    Ok(None) => return FlowState::Closed,
+                    Ok(None) => {
+                        closed_by_proxy();
+                        return FlowState::Closed;
+                    }
                     Err(error) => {
-                        relay.report_failure(
+                        if error.root().is_peer_close() {
+                            closed_by_proxy();
+                        }
+                        relay.report_broken(
                             LogScope::UDP,
                             "Receive failed",
                             &endpoint,

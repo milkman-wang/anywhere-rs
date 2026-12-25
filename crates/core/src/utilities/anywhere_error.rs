@@ -75,6 +75,9 @@ pub enum ProxyError {
     },
     Goaway,
     StreamIdsExhausted,
+    FlowRejected {
+        code: u8,
+    },
     OpenTimeout,
     Unsupported {
         feature: String,
@@ -206,7 +209,7 @@ pub enum TransportError {
     Terminated,
     WriteFailed {
         pending: usize,
-        limit: usize,
+        send_buffer: usize,
     },
 }
 
@@ -220,6 +223,14 @@ pub enum TlsError {
     HelloRetryRequest,
     Record(TlsRecordError),
     Ech(EchError),
+    Reality(RealityError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealityError {
+    InvalidPublicKey,
+    AuthenticationFailed,
+    DecryptionFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,9 +397,12 @@ impl TransportError {
                 description
             }
             Self::Terminated => "transport terminated".into(),
-            Self::WriteFailed { pending, limit } => {
-                format!("send queue full ({pending} of {limit} bytes)")
-            }
+            Self::WriteFailed {
+                pending,
+                send_buffer,
+            } => format!(
+                "downlink write failed ({pending} bytes pending, send buffer {send_buffer} bytes)"
+            ),
         }
     }
 }
@@ -409,6 +423,7 @@ impl TlsError {
             Self::HelloRetryRequest => "server requested hello retry".into(),
             Self::Record(failure) => failure.failure_description(),
             Self::Ech(failure) => failure.failure_description(),
+            Self::Reality(failure) => failure.failure_description(),
         }
     }
 
@@ -444,6 +459,17 @@ impl TlsError {
             other => return format!("alert_{other}"),
         };
         name.into()
+    }
+}
+
+impl RealityError {
+    pub fn failure_description(&self) -> String {
+        match self {
+            Self::InvalidPublicKey => "invalid REALITY public key",
+            Self::AuthenticationFailed => "REALITY authentication failed",
+            Self::DecryptionFailed => "REALITY decryption failed",
+        }
+        .into()
     }
 }
 
@@ -550,6 +576,22 @@ impl ProxyError {
             Self::StreamReset { code } => format!("stream reset (code {code})"),
             Self::Goaway => "server is closing the connection (GOAWAY)".into(),
             Self::StreamIdsExhausted => "stream IDs exhausted".into(),
+            Self::FlowRejected { code } => {
+                let label = match code {
+                    1 => Some("invalid request"),
+                    2 => Some("flow limit reached"),
+                    3 => Some("destination unreachable"),
+                    4 => Some("internal error"),
+                    _ => None,
+                };
+                format!(
+                    "server rejected the flow{}",
+                    AnywhereError::qualifier(&[
+                        label.map(str::to_owned),
+                        Some(format!("code {code}"))
+                    ])
+                )
+            }
             Self::OpenTimeout => "timed out opening a stream".into(),
             Self::Unsupported { feature } => format!("{feature} is not supported"),
             Self::DatagramTooLarge {
@@ -616,10 +658,9 @@ impl AnywhereError {
     pub fn is_logged(&self) -> bool {
         !matches!(
             self,
-            Self::Transport(TransportError::Posix(_, EPIPE) | TransportError::Terminated)
+            Self::Transport(TransportError::Terminated)
                 | Self::Quic(QuicError::Closed { graceful: true })
                 | Self::Routing(RoutingError::Dropped | RoutingError::RejectedByRule { .. })
-                | Self::Tls(TlsError::HelloRetryRequest)
         )
     }
 

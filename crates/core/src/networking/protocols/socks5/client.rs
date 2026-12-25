@@ -129,33 +129,38 @@ impl Socks5Client {
         stream
             .send(Bytes::copy_from_slice(&[VERSION, 1, method]))
             .await?;
-        let reply = stream.read_exact(2).await?;
+        let reply = stream
+            .read_exact_or(2, || {
+                violation("server closed the connection during greeting")
+            })
+            .await?;
         if reply[0] != VERSION {
-            return Err(violation("unexpected SOCKS version"));
+            return Err(violation(&format!(
+                "unexpected server version {}",
+                reply[0]
+            )));
         }
         if reply[1] != method {
             return Err(match reply[1] {
-                0xff | PASSWORD if self.credentials.is_none() => {
-                    error(ProxyError::AuthenticationRequired)
-                }
-                0xff => error(ProxyError::AuthenticationRejected {
-                    status: None,
-                    detail: None,
-                }),
-                _ => violation("server selected an unoffered authentication method"),
+                0xff => violation("server accepted none of the offered auth methods"),
+                selected => violation(&format!("expected auth method {method}, got {selected}")),
             });
         }
         if let Some(credentials) = &self.credentials {
             stream.send(credentials.clone()).await?;
-            let reply = stream.read_exact(2).await?;
+            let reply = stream
+                .read_exact_or(2, || {
+                    violation("server closed the connection during authentication")
+                })
+                .await?;
             if reply[0] != 1 {
                 return Err(violation("unexpected authentication version"));
             }
             if reply[1] != 0 {
-                return Err(error(ProxyError::AuthenticationRejected {
-                    status: Some(reply[1].into()),
-                    detail: None,
-                }));
+                return Err(violation(&format!(
+                    "authentication failed (status {})",
+                    reply[1]
+                )));
             }
         }
         let address: &[u8] = if command == CONNECT {
@@ -166,25 +171,28 @@ impl Socks5Client {
         stream
             .send(Bytes::from([&[VERSION, command, 0][..], address].concat()))
             .await?;
-        let reply = stream.read_exact(4).await?;
+        let reply = stream
+            .read_exact_or(4, || {
+                violation("server closed the connection during command")
+            })
+            .await?;
         if reply[0] != VERSION || reply[2] != 0 {
             return Err(violation("invalid command response"));
         }
         if reply[1] != 0 {
-            return Err(error(ProxyError::TunnelRejected {
-                detail: format!("command rejected with code {}", reply[1]),
-            }));
+            return Err(violation(&format!("command failed (reply {})", reply[1])));
         }
+        let unbound = || violation("server closed the connection before sending the bound address");
         let len = match reply[3] {
             ATYP_IPV4 => 4,
             ATYP_IPV6 => 16,
-            ATYP_DOMAIN => usize::from(stream.read_exact(1).await?[0]),
-            _ => return Err(violation("unknown bound address type")),
+            ATYP_DOMAIN => usize::from(stream.read_exact_or(1, unbound).await?[0]),
+            other => return Err(violation(&format!("unknown address type {other}"))),
         };
         if len == 0 {
             return Err(violation("empty bound address"));
         }
-        let address = stream.read_exact(len + 2).await?;
+        let address = stream.read_exact_or(len + 2, unbound).await?;
         Ok(u16::from_be_bytes([address[len], address[len + 1]]))
     }
 }

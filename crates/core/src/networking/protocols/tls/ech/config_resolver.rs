@@ -68,15 +68,13 @@ pub(in super::super) async fn config_list(
         return match dialer.ech_config_list(&configuration.server_name).await {
             Some(resolved) => Ok(Some(resolved)),
             None => Err(handshake_failed(format!(
-                "Opportunistic ECH: no ECH config published in DNS for {}",
+                "no ECH config published in DNS for {}",
                 configuration.server_name
             ))),
         };
     };
     match resolve_immediate(Some(spec)) {
         Some(decoded) => Ok(Some(decoded)),
-        None => Err(handshake_failed(
-            "ECH requested but its ECHConfigList is not valid base64",
-        )),
+        None => Err(handshake_failed("ECHConfigList is not valid base64")),
     }
 }

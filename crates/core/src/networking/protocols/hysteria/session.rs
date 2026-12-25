@@ -101,7 +101,7 @@ impl Session {
     ) -> Result<Self> {
         let settings = config
             .hysteria()
-            .ok_or_else(|| invalid("missing Hysteria configuration"))?
+            .ok_or_else(|| invalid("password not set"))?
             .runtime(config.connect_address(), config.server_port);
         if settings.password.is_empty() {
             return Err(invalid("empty password"));

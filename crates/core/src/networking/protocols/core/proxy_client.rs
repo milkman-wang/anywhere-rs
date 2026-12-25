@@ -13,7 +13,7 @@ use crate::networking::protocols::trojan::TrojanClient;
 use crate::networking::protocols::vless::{VlessClient, vision_udp, xhttp};
 use crate::networking::protocols::{hysteria, nowhere};
 use crate::networking::transport::{BoxFuture, Dialer};
-use crate::{AnywhereError, Error, ProxyError, Result, Traced, Wire};
+use crate::{AnywhereError, Error, ProxyError, Result, Traced, TransportError, Wire};
 
 #[derive(Clone, Debug)]
 pub struct ProxyClient {
@@ -215,7 +215,13 @@ impl ProxyClient {
                     .await?,
                 );
             }
-            tunnel.ok_or_else(|| invalid(exit, "empty proxy chain"))
+            tunnel.ok_or_else(|| {
+                AnywhereError::Transport(TransportError::ConnectionFailed {
+                    endpoint: None,
+                    detail: "empty proxy chain".into(),
+                })
+                .into()
+            })
         })
     }
 

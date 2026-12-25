@@ -124,8 +124,8 @@ impl UdpTransport {
     ) -> Result<Self> {
         if port == 0 {
             return Err(transport_error(TransportError::ConnectionFailed {
-                endpoint: Some(format!("{host}:{port}")),
-                detail: "invalid UDP port".into(),
+                endpoint: None,
+                detail: format!("invalid port {port}"),
             }));
         }
         let mut candidates = dialer.candidates(host, port, resolution).await?;

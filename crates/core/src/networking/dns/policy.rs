@@ -8,7 +8,8 @@ use super::{
     DnsAnswer, DnsHosts, DnsUpstream, SyntheticAddressPool, TYPE_A, TYPE_AAAA, TYPE_HTTPS, bare,
 };
 use crate::networking::transport::{DialResolution, Dialer};
-use crate::{AnywhereError, DnsError, Error, Result};
+use crate::utilities::log_buffer;
+use crate::{AnywhereError, DnsError, Error, LogScope, Result};
 
 const MAX_BOOTSTRAP_SERVERS: usize = 3;
 
@@ -106,6 +107,29 @@ impl DnsPolicy {
         if upstream == &DnsUpstream::System {
             return self.system(dialer, host, lookup).await;
         }
+        let result = self.attempt_upstream(dialer, host, lookup, upstream).await;
+        if let Err(error) = &result
+            && !matches!(
+                error.root(),
+                AnywhereError::Dns(DnsError::NoAddresses { .. })
+            )
+        {
+            let subject = match lookup {
+                Lookup::Addresses(_) => format!("{host} via {}", upstream.description()),
+                Lookup::Ech => format!("{host} type {TYPE_HTTPS} via {}", upstream.description()),
+            };
+            log_buffer::report(LogScope::DNS, "", Some(subject), error);
+        }
+        result
+    }
+
+    async fn attempt_upstream(
+        &self,
+        dialer: &Dialer,
+        host: &str,
+        lookup: Lookup,
+        upstream: &DnsUpstream,
+    ) -> Result<DnsAnswer> {
         let endpoint = upstream.endpoint_name();
         let endpoints = if let Some(name) = endpoint.as_deref() {
             if name == host && matches!(lookup, Lookup::Addresses(_)) {

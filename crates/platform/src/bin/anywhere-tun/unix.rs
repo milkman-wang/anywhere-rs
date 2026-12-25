@@ -3,6 +3,8 @@ mod hysteria_server;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod linux;
+#[path = "log.rs"]
+mod log;
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 #[path = "madvise.rs"]
 #[allow(unsafe_code, reason = "The allocator calls this C function")]
@@ -54,6 +56,7 @@ const USAGE: &str = "Usage: anywhere-tun (--direct | --proxy FILE) [--settings F
                                   up_mbps, down_mbps, ignore_client_bandwidth, obfuscation
     --proxy, --settings and --network read JSON. --routing accepts ARB1 or ARB2.
     --rules reads ordered JSON rules with their outbounds, geosite and geoip (see README).
+    --log-level LEVEL             Log to standard error: error, warn, info or off (default warn)
     Configure routes and exclude outbound sockets before starting.
     Linux options:
       --tproxy [ADDR:]PORT       Transparent TCP/UDP (default [::], dual stack)
@@ -78,6 +81,7 @@ struct Files {
     ss_server: Option<PathBuf>,
     server: Option<PathBuf>,
     stdin_tun: bool,
+    log: Option<log::Threshold>,
     proxy: Option<PathBuf>,
     settings: Option<PathBuf>,
     network: Option<PathBuf>,
@@ -131,6 +135,14 @@ impl Files {
                             .and_then(|arg| socks::Credentials::parse(arg.to_str()?))
                             .ok_or_else(invalid)?,
                     ));
+                    continue;
+                }
+                Some("--log-level") if files.log.is_none() => {
+                    files.log = Some(
+                        args.next()
+                            .and_then(|arg| log::Threshold::parse(arg.to_str()?))
+                            .ok_or_else(invalid)?,
+                    );
                     continue;
                 }
                 Some("--direct") if !direct => {
@@ -284,6 +296,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     } else {
         TunDevice::start_sockets(dialer.clone(), config)?
     };
+    let mut printer = log::Printer::new(device.logs().clone(), files.log.unwrap_or_default());
     let mut listeners = JoinSet::new();
     if let Some(address) = files.socks {
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
@@ -363,6 +376,7 @@ async fn run(files: Files, _workers: usize) -> io::Result<()> {
     let mut timer = files.router.timer();
     loop {
         tokio::select! {
+            () = printer.run() => {}
             Some(result) = listeners.join_next(), if !listeners.is_empty() => return result?,
             result = device.wait() => return result,
             _ = interrupt.recv() => break,

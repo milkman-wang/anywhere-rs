@@ -8,8 +8,9 @@ use tokio::time::{Instant, timeout};
 use super::protocols::core::{AnyProxyConnection, ProxyClient, ProxyConnection, ProxyRequest};
 use super::transport::Dialer;
 use crate::models::{LatencyResult, ProxyConfiguration};
+use crate::utilities::log_buffer::{self, LogEntry, LogLevel};
 use crate::utilities::uuid::Uuid;
-use crate::{AnywhereError, Result, TlsError};
+use crate::{AnywhereError, LogScope, RealityError, Result, TlsError};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_TESTS: usize = 6;
@@ -34,15 +35,33 @@ impl LatencyTester {
     pub async fn test(&self, configuration: &ProxyConfiguration) -> LatencyResult {
         match timeout(PROBE_TIMEOUT, self.probe(configuration)).await {
             Ok(Ok(Some(elapsed))) => LatencyResult::measured(elapsed),
-            Ok(Err(error))
+            Ok(Ok(None)) => LatencyResult::Failed,
+            Ok(Err(error)) => {
+                log_buffer::report(
+                    LogScope::LATENCY,
+                    "",
+                    Some(configuration.name.clone()),
+                    &error,
+                );
                 if matches!(
                     error.root(),
-                    AnywhereError::Tls(TlsError::CertificateValidationFailed { .. })
-                ) =>
-            {
-                LatencyResult::Insecure
+                    AnywhereError::Tls(
+                        TlsError::CertificateValidationFailed { .. }
+                            | TlsError::Reality(RealityError::AuthenticationFailed)
+                    )
+                ) {
+                    LatencyResult::Insecure
+                } else {
+                    LatencyResult::Failed
+                }
             }
-            _ => LatencyResult::Failed,
+            Err(_) => {
+                log_buffer::log(LogEntry {
+                    subject: Some(configuration.name.clone()),
+                    ..LogEntry::new(LogLevel::Error, LogScope::LATENCY, "Timed out")
+                });
+                LatencyResult::Failed
+            }
         }
     }
 

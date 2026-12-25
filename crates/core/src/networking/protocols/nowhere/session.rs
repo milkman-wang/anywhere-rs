@@ -9,14 +9,14 @@ use tokio::time::{Instant, interval};
 use super::morph::{MorphCodec, MorphPacket};
 use super::protocol::{self, CLOSE_OK, EXPORTER, Request};
 use super::udp::{Routes, UdpFlow};
-use super::{APPLICATION_PROTOCOL, NowhereConfiguration, closed, stream, violation};
+use super::{APPLICATION_PROTOCOL, NowhereConfiguration, error, stream, unnegotiated, violation};
 use crate::models::ProxyConfiguration;
 use crate::networking::protocols::core::{AnyProxyConnection, ProxyRequest};
 use crate::networking::protocols::quic::{
     QuicConfig, QuicConnection, QuicStream, QuicTuning, TunneledDatagrams,
 };
 use crate::networking::transport::{AnyByteTransport, DatagramTransport, Dialer};
-use crate::{Result, Traced, Wire};
+use crate::{ProxyError, Result, Traced, Wire};
 
 struct Carrier<T> {
     inner: T,
@@ -105,7 +105,7 @@ impl Session {
     ) -> Result<Arc<Self>> {
         let connection = connect(dialer, config, settings, tunnel).await?;
         if connection.negotiated_alpn() != Some(APPLICATION_PROTOCOL) {
-            return Err(violation("portal did not negotiate nw3"));
+            return Err(unnegotiated());
         }
         let exporter = connection.export_keying_material(EXPORTER, &[], 32)?;
         let auth = protocol::auth(&settings.key, true, &exporter)?;
@@ -223,16 +223,24 @@ impl Reservation {
 
     async fn begin(self, request: Request) -> Result<AnyProxyConnection> {
         if request.udp && self.session.connection.max_datagram_payload_size() < 4 {
-            return Err(violation("portal does not support QUIC DATAGRAM"));
+            return Err(violation("QUIC DATAGRAM is unavailable"));
         }
         let stream = self.session.connection.open_bi().await?;
         let flow =
             protocol::flow_id(stream.id()).inspect_err(|_| self.session.usage().draining = true)?;
         stream.send(request.frame(&[])).await?;
-        let pending = protocol::ready(stream.receive().await?.ok_or_else(closed)?)?;
+        let pending = protocol::ready(stream.receive().await?.ok_or_else(|| {
+            error(ProxyError::ConnectionClosed {
+                detail: Some(if request.udp {
+                    "UDP control stream closed before READY".into()
+                } else {
+                    "stream closed before complete READY".into()
+                }),
+            })
+        })?)?;
         if request.udp {
             if !pending.is_empty() {
-                return Err(violation("unexpected UDP control data"));
+                return Err(violation("unexpected UDP control stream data"));
             }
             Ok(AnyProxyConnection::new(UdpFlow::new(
                 self,

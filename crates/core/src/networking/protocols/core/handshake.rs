@@ -6,7 +6,7 @@ use tokio::time::timeout;
 use super::{AnyProxyConnection, ProxyConnection};
 use crate::networking::protocols::direct::DirectProxyConnection;
 use crate::networking::transport::{AnyByteTransport, ByteTransport, Dialer};
-use crate::{AnywhereError, ProxyError, Result, Traced, Wire};
+use crate::{AnywhereError, Error, ProxyError, Result, Traced, Wire};
 
 pub(in crate::networking::protocols) async fn handshake_timeout<T>(
     dialer: &Dialer,
@@ -16,6 +16,16 @@ pub(in crate::networking::protocols) async fn handshake_timeout<T>(
     timeout(dialer.connect_timeout(), handshake)
         .await
         .map_err(|_| AnywhereError::Proxy(wire, ProxyError::OpenTimeout))?
+}
+
+fn closed(wire: Wire) -> Error {
+    AnywhereError::Proxy(
+        wire,
+        ProxyError::HandshakeFailed {
+            detail: "connection closed during handshake".into(),
+        },
+    )
+    .into()
 }
 
 pub(in crate::networking::protocols) struct Handshake {
@@ -41,36 +51,42 @@ impl Handshake {
         &self.buffer
     }
 
-    pub async fn read_more(&mut self) -> Result<()> {
+    pub async fn read_more_or(&mut self, closed: impl FnOnce() -> Error) -> Result<()> {
         let chunk = self.transport.receive().await?;
-        self.append(chunk)
+        self.append(chunk, closed)
     }
 
-    pub async fn read_more_traced(&mut self, operation: &str) -> Result<()> {
+    pub async fn read_more_traced_or(
+        &mut self,
+        operation: &str,
+        closed: impl FnOnce() -> Error,
+    ) -> Result<()> {
         let chunk = self
             .transport
             .receive()
             .await
             .traced(self.wire, operation, None)?;
-        self.append(chunk)
+        self.append(chunk, closed)
     }
 
-    fn append(&mut self, chunk: Option<Bytes>) -> Result<()> {
-        let chunk = chunk.filter(|chunk| !chunk.is_empty()).ok_or_else(|| {
-            AnywhereError::Proxy(
-                self.wire,
-                ProxyError::HandshakeFailed {
-                    detail: "connection closed during handshake".into(),
-                },
-            )
-        })?;
+    fn append(&mut self, chunk: Option<Bytes>, closed: impl FnOnce() -> Error) -> Result<()> {
+        let chunk = chunk.filter(|chunk| !chunk.is_empty()).ok_or_else(closed)?;
         self.buffer.extend_from_slice(&chunk);
         Ok(())
     }
 
     pub async fn read_exact(&mut self, count: usize) -> Result<Bytes> {
+        let wire = self.wire;
+        self.read_exact_or(count, || closed(wire)).await
+    }
+
+    pub async fn read_exact_or(
+        &mut self,
+        count: usize,
+        closed: impl Fn() -> Error,
+    ) -> Result<Bytes> {
         while self.buffer.len() < count {
-            self.read_more().await?;
+            self.read_more_or(&closed).await?;
         }
         Ok(self.buffer.split_to(count).freeze())
     }

@@ -58,19 +58,10 @@ async fn download_first<D, U>(
     }
 }
 
-fn check_status(status: StatusCode) -> Result<()> {
-    match status {
-        StatusCode::OK => Ok(()),
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            Err(error(ProxyError::AuthenticationRejected {
-                status: Some(status.as_u16().into()),
-                detail: None,
-            }))
-        }
-        _ => Err(error(ProxyError::TunnelRejected {
-            detail: format!("XHTTP returned {status}"),
-        })),
-    }
+fn upload_rejected(status: StatusCode) -> Error {
+    error(ProxyError::TunnelRejected {
+        detail: format!("upload status {}", status.as_u16()),
+    })
 }
 
 impl Endpoint<'_> {
@@ -94,7 +85,9 @@ impl Pool {
         initial_data: Bytes,
     ) -> Result<AnyByteTransport> {
         let XrayTransportLayer::XHttp(settings) = config.xray_transport_layer() else {
-            return Err(invalid("missing XHTTP settings"));
+            return Err(invalid(
+                "XHTTP transport specified but no XHTTP configuration",
+            ));
         };
         let security = config.xray_security_layer();
         let download = settings.download_settings.as_deref();
@@ -250,23 +243,36 @@ impl Carrier {
 }
 
 impl Exchange {
-    async fn response(&self) -> Result<()> {
-        match self {
-            Self::Http1(exchange) => exchange.response().await,
-            Self::Http2(stream, _) => check_status(stream.response().await?.status()),
-            Self::Http3(stream, _) => check_status(stream.response().await?.status()),
+    async fn response(&self, upload: bool) -> Result<()> {
+        let status = match self {
+            Self::Http1(exchange) => return exchange.response().await,
+            Self::Http2(stream, _) => stream.response().await?.status(),
+            Self::Http3(stream, _) => stream.response().await?.status(),
+        };
+        if status == StatusCode::OK {
+            return Ok(());
         }
+        let code = status.as_u16();
+        Err(match self {
+            _ if upload => upload_rejected(status),
+            Self::Http3(..) => error(ProxyError::HandshakeFailed {
+                detail: format!("H3 request rejected with status {code}"),
+            }),
+            _ => error(ProxyError::HandshakeFailed {
+                detail: format!("H2 response rejected (status {code})"),
+            }),
+        })
     }
 
     async fn accept(&self) -> Result<()> {
         match self {
             Self::Http1(exchange) => exchange.accept().await,
-            _ => self.response().await,
+            _ => self.response(false).await,
         }
     }
 
     async fn drain(&self) -> Result<()> {
-        self.response().await?;
+        self.response(true).await?;
         while self.receive().await?.is_some() {}
         Ok(())
     }
@@ -375,7 +381,7 @@ impl Packets {
                 .pending
                 .reserve()
                 .await
-                .map_err(|_| error(ProxyError::StreamClosed))?;
+                .map_err(|_| error(ProxyError::ConnectionClosed { detail: None }))?;
             let chunk = data.split_to(size.min(data.len()));
             let sequence = state.sequence;
             state.sequence += 1;
@@ -479,7 +485,7 @@ impl Session {
         let mut failure = self.failure.subscribe();
         let result = tokio::select! {
             biased;
-            reason = failure.wait_for(Option::is_some) => Err(reason.ok().and_then(|error| error.clone()).unwrap_or_else(|| error(ProxyError::StreamClosed))),
+            reason = failure.wait_for(Option::is_some) => Err(reason.ok().and_then(|error| error.clone()).unwrap_or_else(|| error(ProxyError::ConnectionClosed { detail: None }))),
             result = operation => result,
         };
         if let Err(reason) = &result {

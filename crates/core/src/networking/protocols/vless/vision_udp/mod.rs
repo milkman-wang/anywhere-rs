@@ -19,8 +19,10 @@ fn invalid(detail: &str) -> Error {
     })
 }
 
-fn closed() -> Error {
-    error(ProxyError::StreamClosed)
+fn closed(detail: &str) -> Error {
+    error(ProxyError::ConnectionClosed {
+        detail: Some(detail.into()),
+    })
 }
 
 pub fn global_id(source_address: &str) -> [u8; 8] {
@@ -74,7 +76,9 @@ impl Pool {
                     client.dialer(),
                     id.is_some(),
                 );
-                let stream = carrier.reserve(&target, id).ok_or_else(closed)?;
+                let stream = carrier
+                    .reserve(&target, id)
+                    .ok_or_else(|| closed("mux client closed"))?;
                 carriers.push(carrier);
                 stream
             }

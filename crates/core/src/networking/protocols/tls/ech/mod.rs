@@ -10,9 +10,10 @@ pub use encryption::{
     parse_retry_config_list,
 };
 
+use super::client::handshake_failed;
 use super::client_hello_builder::{EchClientHello, build_ech_client_hello};
+use crate::Result;
 use crate::crypto::random;
-use crate::{EchError, Result};
 
 pub(super) fn client_hello(
     config_list: &[u8],
@@ -23,11 +24,11 @@ pub(super) fn client_hello(
     alpn: Option<&[String]>,
 ) -> Result<EchClientHello> {
     let configs = EchConfig::parse_list(config_list)?;
-    let config =
-        EchConfig::pick(&configs).ok_or_else(|| config::ech_error(EchError::NoCompatibleConfig))?;
+    let config = EchConfig::pick(&configs)
+        .ok_or_else(|| handshake_failed("ECHConfigList contains no usable config"))?;
     let cipher_suite = config
         .pick_cipher_suite()
-        .ok_or_else(|| config::ech_error(EchError::NoCompatibleCipherSuite))?;
+        .ok_or_else(|| handshake_failed("ECH config offers no supported cipher suite"))?;
     let inner_random: [u8; 32] = random::array();
     build_ech_client_hello(
         outer_random,

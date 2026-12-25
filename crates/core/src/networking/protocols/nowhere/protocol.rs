@@ -14,7 +14,10 @@ pub(super) const CLOSE_OK: u64 = 0x100;
 
 pub(super) fn auth(key: &str, quic: bool, exporter: &[u8]) -> Result<Bytes> {
     if key.is_empty() || exporter.len() != 32 {
-        return Err(invalid("invalid authentication material"));
+        return Err(error(ProxyError::AuthenticationRejected {
+            status: None,
+            detail: Some("invalid authentication material".into()),
+        }));
     }
     let salt = digest(Sha256, &[b"nowhere/nw3/auth-root"]);
     let root = hkdf_extract(Sha256, &salt, key.as_bytes());
@@ -83,15 +86,22 @@ impl Target {
             normalized = if host.is_ascii() {
                 host.to_ascii_lowercase()
             } else {
-                idna::domain_to_ascii_strict(host).map_err(|_| invalid("invalid IDNA target"))?
+                idna::domain_to_ascii_strict(host)
+                    .map_err(|_| invalid("target is not valid IDNA"))?
             };
+            if normalized.is_empty() || normalized.len() > 253 {
+                return Err(violation(&format!(
+                    "invalid target length ({})",
+                    normalized.len()
+                )));
+            }
             if !valid_name(normalized.as_bytes()) {
-                return Err(invalid("invalid target domain"));
+                return Err(invalid("invalid DNS target"));
             }
             &normalized
         };
         if port == 0 {
-            return Err(invalid("invalid target port"));
+            return Err(invalid("invalid zero target port"));
         }
         Ok(Self(
             socks_address::encode(host, port)
@@ -137,17 +147,11 @@ impl Target {
 }
 
 pub(super) fn ready(mut data: Bytes) -> Result<Bytes> {
-    let reason = match data.first() {
-        Some(0) => return Ok(data.split_off(1)),
-        Some(1) => "invalid request",
-        Some(2) => "flow limit",
-        Some(3) => "dial failed",
-        Some(4) => "internal error",
-        _ => return Err(violation("invalid flow result")),
-    };
-    Err(error(ProxyError::TunnelRejected {
-        detail: reason.into(),
-    }))
+    match data.first() {
+        Some(0) => Ok(data.split_off(1)),
+        Some(&code @ 1..=4) => Err(error(ProxyError::FlowRejected { code })),
+        _ => Err(violation("invalid flow result")),
+    }
 }
 
 pub(super) fn flow_id(stream: u64) -> Result<u32> {

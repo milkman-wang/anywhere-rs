@@ -9,7 +9,7 @@ use super::{error, invalid, violation};
 use crate::crypto::random;
 use crate::networking::protocols::core::Handshake;
 use crate::networking::protocols::quic::varint;
-use crate::{ProxyError, Result};
+use crate::{Error, ProxyError, Result};
 
 const MAX_ADDRESS: usize = 2048;
 const MAX_MESSAGE: usize = 2048;
@@ -47,16 +47,24 @@ fn put_field(out: &mut BytesMut, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+fn stream_closed() -> Error {
+    error(ProxyError::ConnectionClosed {
+        detail: Some("stream closed before response".into()),
+    })
+}
+
 async fn read_field(handshake: &mut Handshake, limit: usize) -> Result<Bytes> {
     loop {
         if let Some((length, consumed)) = varint::decode(handshake.buffered()) {
             if length > limit as u64 {
-                return Err(violation("oversized TCP response field"));
+                return Err(violation("malformed TCP response"));
             }
-            handshake.read_exact(consumed).await?;
-            return handshake.read_exact(length as usize).await;
+            handshake.read_exact_or(consumed, stream_closed).await?;
+            return handshake
+                .read_exact_or(length as usize, stream_closed)
+                .await;
         }
-        handshake.read_more().await?;
+        handshake.read_more_or(stream_closed).await?;
     }
 }
 
@@ -103,7 +111,7 @@ pub(super) fn server_response(failure: Option<&str>) -> Bytes {
 }
 
 pub(super) async fn tcp_response(handshake: &mut Handshake) -> Result<()> {
-    let status = handshake.read_exact(1).await?[0];
+    let status = handshake.read_exact_or(1, stream_closed).await?[0];
     let message = read_field(handshake, MAX_MESSAGE).await?;
     read_field(handshake, MAX_PADDING).await?;
     if status != 0 {

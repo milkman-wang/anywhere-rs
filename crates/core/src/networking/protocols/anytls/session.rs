@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -9,12 +10,13 @@ use tokio::time::Instant;
 use super::padding::Scheme;
 use super::protocol::{
     ALERT, FIN, Frames, HEART_REQUEST, HEART_RESPONSE, PSH, SERVER_SETTINGS, SYN_ACK,
-    UPDATE_PADDING, frame,
+    UPDATE_PADDING, WASTE, frame,
 };
 use super::stream::{Inbox, Stream};
 use super::{closed, error};
 use crate::networking::transport::{AnyByteTransport, ByteTransport};
-use crate::{Error, ProxyError, Result};
+use crate::utilities::log_buffer;
+use crate::{Error, LogScope, ProxyError, Result};
 
 enum Write {
     Packet(BytesMut, Option<oneshot::Sender<Result<()>>>),
@@ -132,7 +134,11 @@ impl Session {
     }
 
     pub async fn write(&self, id: u32, packet: BytesMut) -> Result<()> {
-        let permit = self.outbound.reserve().await.map_err(|_| closed())?;
+        let permit = self.outbound.reserve().await.map_err(|_| {
+            error(ProxyError::ConnectionClosed {
+                detail: Some("multiplexer closed".into()),
+            })
+        })?;
         let (sent, receipt) = oneshot::channel();
         {
             let mut state = self.lock();
@@ -205,7 +211,7 @@ impl Session {
                 self.finish(
                     id,
                     Err(error(ProxyError::TunnelRejected {
-                        detail: String::from_utf8_lossy(&data).into_owned(),
+                        detail: message(&data).into(),
                     })),
                     false,
                 );
@@ -217,16 +223,19 @@ impl Session {
                 }
             }
             SERVER_SETTINGS => {
-                if let Some(version) = std::str::from_utf8(&data).ok().and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("v=")?.parse::<u8>().ok())
-                }) {
-                    self.lock().version = version;
+                let settings = string_map(&data);
+                match settings.get("v").and_then(|value| value.parse::<u8>().ok()) {
+                    Some(version) => self.lock().version = version,
+                    None => log_buffer::warning(
+                        LogScope::ANY_TLS,
+                        format!("Invalid server settings {}", describe_map(&settings)),
+                        None,
+                    ),
                 }
             }
             ALERT => {
                 return Err(error(ProxyError::ProtocolViolation {
-                    detail: String::from_utf8_lossy(&data).into_owned(),
+                    detail: format!("server alert ({})", message(&data)),
                 }));
             }
             HEART_REQUEST => self
@@ -234,18 +243,49 @@ impl Session {
                 .send(Write::Packet(frame(HEART_RESPONSE, id, &[]), None))
                 .await
                 .map_err(|_| closed())?,
-            UPDATE_PADDING => {
-                if let Some(scheme) = Scheme::parse(&data) {
-                    self.outbound
-                        .send(Write::Update(scheme))
-                        .await
-                        .map_err(|_| closed())?;
-                }
-            }
-            _ => {}
+            UPDATE_PADDING => match Scheme::parse(&data) {
+                Some(scheme) => self
+                    .outbound
+                    .send(Write::Update(scheme))
+                    .await
+                    .map_err(|_| closed())?,
+                None => log_buffer::warning(LogScope::ANY_TLS, "Invalid padding scheme", None),
+            },
+            WASTE | HEART_RESPONSE => {}
+            _ => log_buffer::warning(
+                LogScope::ANY_TLS,
+                format!("Unknown command {command}"),
+                None,
+            ),
         }
         Ok(())
     }
+}
+
+fn message(data: &[u8]) -> &str {
+    std::str::from_utf8(data).unwrap_or("<binary>")
+}
+
+fn string_map(data: &[u8]) -> BTreeMap<String, String> {
+    std::str::from_utf8(data)
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn describe_map(map: &BTreeMap<String, String>) -> String {
+    if map.is_empty() {
+        return "[:]".into();
+    }
+    let pairs: Vec<_> = map
+        .iter()
+        .map(|(key, value)| format!("{key:?}: {value:?}"))
+        .collect();
+    format!("[{}]", pairs.join(", "))
 }
 
 impl Drop for Session {
@@ -259,7 +299,11 @@ async fn read_loop(session: &Weak<Session>, transport: &AnyByteTransport) -> Err
     loop {
         match transport.receive().await {
             Ok(Some(chunk)) if !chunk.is_empty() => frames.push(chunk),
-            Ok(_) => return error(ProxyError::ConnectionClosed { detail: None }),
+            Ok(_) => {
+                return error(ProxyError::ConnectionClosed {
+                    detail: Some("session closed by peer".into()),
+                });
+            }
             Err(failure) => return failure,
         }
         while let Some((command, id, data)) = frames.next() {

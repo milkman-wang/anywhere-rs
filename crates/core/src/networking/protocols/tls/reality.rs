@@ -1,7 +1,7 @@
 use boring::pkey::Id;
 use boring::x509::X509;
 
-use super::client::{TlsClient, certificate_failed, handshake_failed};
+use super::client::{TlsClient, handshake_failed};
 use super::record_connection::TlsRecordConnection;
 use crate::crypto::aead::{Aead, AeadAlgorithm, TAG_LEN};
 use crate::crypto::digest::{HashAlgorithm, constant_time_eq, hkdf_expand, hkdf_extract, hmac};
@@ -9,7 +9,9 @@ use crate::crypto::x25519;
 use crate::models::{RealityConfiguration, TlsConfiguration, TlsVersion};
 use crate::networking::transport::{ByteTransport, DialResolution, Dialer, TcpTransport};
 use crate::utilities::unix_time;
-use crate::{AnywhereError, Error, LogScope, ProxyError, Result, Traced, Wire};
+use crate::{
+    AnywhereError, Error, LogScope, ProxyError, RealityError, Result, TlsError, Traced, Wire,
+};
 
 const VERSION: [u8; 3] = [26, 9, 9];
 pub(super) const SESSION_ID_OFFSET: usize = 4 + 2 + 32 + 1;
@@ -19,6 +21,10 @@ pub struct RealityClient {
     tls: TlsConfiguration,
     public_key: [u8; 32],
     short_id: [u8; 8],
+}
+
+pub(super) fn reality_failure(failure: RealityError) -> Error {
+    AnywhereError::Tls(TlsError::Reality(failure)).into()
 }
 
 fn invalid(detail: &str) -> Error {
@@ -49,9 +55,9 @@ impl RealityClient {
             .public_key
             .as_slice()
             .try_into()
-            .map_err(|_| invalid("Reality public key must be 32 bytes"))?;
+            .map_err(|_| reality_failure(RealityError::InvalidPublicKey))?;
         if public_key == [0; 32] {
-            return Err(invalid("invalid Reality public key"));
+            return Err(reality_failure(RealityError::InvalidPublicKey));
         }
         let mut short_id = [0; 8];
         short_id
@@ -95,6 +101,7 @@ impl RealityClient {
         TlsClient::new(self.tls.clone(), dialer.clone())
             .establish(transport, Some(self))
             .await
+            .map(TlsRecordConnection::into_reality)
             .traced(LogScope::REALITY, "handshake", endpoint)
     }
 
@@ -146,23 +153,21 @@ pub(super) struct Authentication {
 }
 
 impl Authentication {
-    pub fn verify(&self, der: &[u8]) -> Result<()> {
-        let certificate =
-            X509::from_der(der).map_err(|_| certificate_failed("invalid Reality certificate"))?;
-        let key = certificate
-            .public_key()
-            .map_err(|_| certificate_failed("invalid Reality certificate key"))?;
+    pub fn verify(&self, der: &[u8]) -> bool {
+        let Ok(certificate) = X509::from_der(der) else {
+            return false;
+        };
+        let Ok(key) = certificate.public_key() else {
+            return false;
+        };
         if key.id() != Id::ED25519 {
-            return Err(certificate_failed("expected a Reality Ed25519 certificate"));
+            return false;
         }
         let mut raw = [0; 32];
-        let public = key
-            .raw_public_key(&mut raw)
-            .map_err(|_| certificate_failed("invalid Ed25519 key"))?;
+        let Ok(public) = key.raw_public_key(&mut raw) else {
+            return false;
+        };
         let expected = hmac(HashAlgorithm::Sha512, &self.auth_key, &[public]);
-        if !constant_time_eq(certificate.signature().as_slice(), &expected) {
-            return Err(certificate_failed("Reality server authentication failed"));
-        }
-        Ok(())
+        constant_time_eq(certificate.signature().as_slice(), &expected)
     }
 }

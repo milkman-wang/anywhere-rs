@@ -87,7 +87,7 @@ impl Generation {
     }
 
     async fn lookup(&self, dialer: &Dialer, host: &str, lookup: Lookup) -> Result<DnsAnswer> {
-        let host = normalized_host(bare(host)).ok_or_else(|| failed(host, "invalid DNS name"))?;
+        let host = normalized_host(bare(host)).ok_or_else(|| failed(host, "name not encodable"))?;
         let key = (host.clone(), lookup);
         let (slot, stale) = {
             let mut cache = self.cache();

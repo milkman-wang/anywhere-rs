@@ -41,7 +41,6 @@ pub async fn connect(
         stream: setup
             .await
             .traced(Wire::Grpc, "preface/HEADERS write", None)?,
-        method,
         multi: settings.multi_mode,
         reader: Mutex::default(),
         writer: Mutex::new(()),
@@ -89,7 +88,6 @@ fn request(settings: &GrpcConfiguration, fallback: &str, method: &str) -> Result
 
 struct GrpcTransport {
     stream: Stream,
-    method: String,
     multi: bool,
     reader: Mutex<Reader>,
     writer: Mutex<()>,
@@ -110,9 +108,10 @@ impl GrpcTransport {
         if !reader.headers_checked {
             let response = self.stream.response().await?;
             if response.status() != StatusCode::OK {
-                return Err(error(ProxyError::HandshakeFailed {
-                    detail: format!("gRPC returned HTTP {}", response.status()),
-                }));
+                return Err(invalid(&format!(
+                    "gRPC response rejected (status {})",
+                    response.status().as_u16()
+                )));
             }
             let headers = response.headers();
             if headers.contains_key("grpc-status") {
@@ -164,12 +163,36 @@ impl GrpcTransport {
         }
         Err(error(ProxyError::RpcFailed {
             status,
-            method: self.method.clone(),
+            method: status_name(status),
             message: headers
                 .get("grpc-message")
                 .map(|v| decode_message(v.as_bytes())),
         }))
     }
+}
+
+fn status_name(code: i32) -> String {
+    match code {
+        0 => "OK",
+        1 => "CANCELLED",
+        2 => "UNKNOWN",
+        3 => "INVALID_ARGUMENT",
+        4 => "DEADLINE_EXCEEDED",
+        5 => "NOT_FOUND",
+        6 => "ALREADY_EXISTS",
+        7 => "PERMISSION_DENIED",
+        8 => "RESOURCE_EXHAUSTED",
+        9 => "FAILED_PRECONDITION",
+        10 => "ABORTED",
+        11 => "OUT_OF_RANGE",
+        12 => "UNIMPLEMENTED",
+        13 => "INTERNAL",
+        14 => "UNAVAILABLE",
+        15 => "DATA_LOSS",
+        16 => "UNAUTHENTICATED",
+        _ => return format!("UNKNOWN({code})"),
+    }
+    .into()
 }
 
 fn decode_message(mut input: &[u8]) -> String {

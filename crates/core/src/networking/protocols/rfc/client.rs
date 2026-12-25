@@ -152,7 +152,7 @@ impl<'a> RfcClient<'a> {
                 transport
             };
             let request = http11::request(self.settings, &self.authority);
-            http11::establish(Handshake::new(Wire::Rfc, transport), request)
+            http11::establish(Handshake::new(Wire::Http11, transport), request)
                 .await
                 .traced(Wire::HttpConnect, "CONNECT", Some(self.authority.clone()))
         })
@@ -184,15 +184,23 @@ impl<'a> RfcClient<'a> {
         let stream = client.request(request, false).await?;
         let status = stream.response().await?.status();
         if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            return Err(error(ProxyError::AuthenticationRejected {
-                status: Some(407),
-                detail: None,
-            }));
+            return Err(AnywhereError::Proxy(
+                Wire::Http2,
+                ProxyError::AuthenticationRejected {
+                    status: Some(407),
+                    detail: None,
+                },
+            )
+            .into());
         }
         if !status.is_success() {
-            return Err(error(ProxyError::TunnelRejected {
-                detail: format!("HTTP/2 CONNECT rejected: {status}"),
-            }));
+            return Err(AnywhereError::Proxy(
+                Wire::Http2,
+                ProxyError::TunnelRejected {
+                    detail: format!("CONNECT rejected: {}", status.as_u16()),
+                },
+            )
+            .into());
         }
         Ok(AnyProxyConnection::new(DirectProxyConnection::new(stream)))
     }

@@ -88,6 +88,7 @@ impl Tunnel {
         packets: bool,
     ) -> io::Result<Self> {
         let output = Output::new(config.output_capacity, writers, tcp_offload);
+        output.logs.install_as_sink();
         let mut tunnel = Self {
             dialer,
             output: output.clone(),
@@ -291,6 +292,7 @@ fn closed() -> io::Error {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        self.output.logs.remove_as_sink();
         self.ingress.send_replace(None);
         self.output.close();
     }

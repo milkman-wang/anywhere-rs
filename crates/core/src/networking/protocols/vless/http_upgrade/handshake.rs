@@ -47,7 +47,7 @@ impl Upgrade<'_> {
             let request = self.request(fallback_host)?;
             timeout(Duration::from_secs(30), request.exchange(&transport))
                 .await
-                .map_err(|_| AnywhereError::Proxy(request.wire, ProxyError::OpenTimeout))?
+                .map_err(|_| request.failed("handshake timed out"))?
         };
         handshake.await.inspect_err(|_| transport.cancel())
     }
@@ -224,17 +224,19 @@ impl Request {
                 };
             }
             if buffer.len() >= remaining {
-                return Err(self.failed("upgrade response headers exceed 64 KiB"));
+                return Err(self.failed("response headers too large"));
             }
             scan = buffer.len().saturating_sub(3);
-            stream.read_more_traced(response).await?;
+            stream
+                .read_more_traced_or(response, || self.failed("empty response from server"))
+                .await?;
         }
     }
 
     fn validate(&self, head: &[u8]) -> Result<bool> {
         let malformed = || self.failed("malformed HTTP Upgrade response");
         let mut lines = std::str::from_utf8(head)
-            .map_err(|_| malformed())?
+            .map_err(|_| self.failed("response headers could not be decoded"))?
             .split("\r\n");
         let status = lines
             .next()
@@ -247,17 +249,9 @@ impl Request {
         match code.parse::<i32>().map_err(|_| malformed())? {
             101 => (),
             100..=199 => return Ok(false),
-            status @ (401 | 407) => {
-                return Err(AnywhereError::Proxy(
-                    self.wire,
-                    ProxyError::AuthenticationRejected {
-                        status: Some(status),
-                        detail: (!reason.is_empty()).then(|| reason.into()),
-                    },
-                )
-                .into());
+            _ => {
+                return Err(self.failed(&format!("expected HTTP 101, got HTTP/1.1 {status}")));
             }
-            _ => return Err(self.failed(&format!("expected HTTP 101, got {code}"))),
         }
         let mut upgrade = false;
         let mut connection = false;
@@ -295,7 +289,7 @@ impl Request {
             }
         }
         if !upgrade || !connection {
-            return Err(self.failed("missing Upgrade or Connection header"));
+            return Err(self.failed("missing Upgrade/Connection headers in 101 response"));
         }
         if accept != self.accept.as_deref() {
             return Err(self.failed("wrong or missing Sec-WebSocket-Accept"));

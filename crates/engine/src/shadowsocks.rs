@@ -10,7 +10,7 @@ use anywhere_core::networking::protocols::shadowsocks::{ShadowsocksUdpCodec, Sha
 use anywhere_core::networking::transport::{
     DatagramTransport, DialResolution, Dialer, UdpTransport,
 };
-use anywhere_core::{AnywhereError, Error, ProxyError, Result, Wire};
+use anywhere_core::{AnywhereError, Error, ProxyError, Result, Traced, Wire};
 use bytes::Bytes;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -70,7 +70,8 @@ impl Pool {
         let slot = &registration.slot;
         slot.session
             .get_or_try_init(|| Session::connect(dialer, client, config, slot.routes.clone()))
-            .await?;
+            .await
+            .traced(Wire::Shadowsocks, "dial", Some(config.name.clone()))?;
         if !registration.is_connected() {
             return Err(closed());
         }
@@ -194,6 +195,15 @@ impl Carrier {
             )
             .await
             .map(Self::Direct)
+            .traced(
+                Wire::Shadowsocks,
+                "UDP connect",
+                Some(format!(
+                    "{}:{}",
+                    config.connect_address(),
+                    config.server_port
+                )),
+            )
         }
     }
 
@@ -235,15 +245,20 @@ impl Session {
         config: &ProxyConfiguration,
         routes: Arc<Mutex<Routes>>,
     ) -> Result<Self> {
-        let mode = config
-            .shadowsocks()
+        let settings = config.shadowsocks();
+        let mode = settings
             .and_then(ShadowsocksUdpMode::for_configuration)
             .ok_or_else(|| {
+                let detail = match settings {
+                    Some(settings) if settings.cipher().is_none() => {
+                        format!("unknown method {}", settings.method)
+                    }
+                    Some(_) => "malformed Shadowsocks 2022 PSK".into(),
+                    None => "invalid UDP method or key".into(),
+                };
                 AnywhereError::Proxy(
                     Wire::Shadowsocks,
-                    ProxyError::InvalidConfiguration {
-                        detail: "invalid UDP method or key".into(),
-                    },
+                    ProxyError::InvalidConfiguration { detail },
                 )
             })?;
         let codec = Arc::new(Mutex::new(ShadowsocksUdpCodec::new(mode)));

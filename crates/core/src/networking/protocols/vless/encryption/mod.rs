@@ -156,7 +156,9 @@ impl Encryption {
         self.padded_hello(&transport, hello, &mut cipher).await?;
 
         let mut input = Handshake::new(Wire::VlessEncryption, transport.clone());
-        let sealed = input.read_exact(SERVER_KEY_LENGTH + TAG_LEN).await?;
+        let sealed = input
+            .read_exact_or(SERVER_KEY_LENGTH + TAG_LEN, closed)
+            .await?;
         let server_keys = cipher.open_server_key(&sealed)?;
         let (ciphertext, peer) = server_keys.split_at(MLKEM.ciphertext_bytes());
         let kem_secret = private
@@ -164,7 +166,7 @@ impl Encryption {
             .map_err(|_| handshake_failed("ML-KEM-768 decapsulation failed"))?;
         let peer = peer
             .try_into()
-            .map_err(|_| handshake_failed("invalid X25519 server key length"))?;
+            .map_err(|_| handshake_failed("PFS server hello has wrong length"))?;
         let dh_secret = x25519::key_agreement(&pair.private_key, peer)
             .map_err(|_| handshake_failed("invalid X25519 server key"))?;
         let mut pfs = [0; 64];
@@ -174,10 +176,10 @@ impl Encryption {
         let tx = RecordCipher::new(&client_keys, &key)?;
         let mut rx = RecordCipher::new(&server_keys, &key)?;
         let ticket: [u8; 16] = rx
-            .open_field(&input.read_exact(16 + TAG_LEN).await?)?
+            .open_field(&input.read_exact_or(16 + TAG_LEN, closed).await?)?
             .try_into()
             .map_err(|_| handshake_failed("invalid VLESS session ticket"))?;
-        let size = rx.open_field(&input.read_exact(LENGTH_FRAME).await?)?;
+        let size = rx.open_field(&input.read_exact_or(LENGTH_FRAME, closed).await?)?;
         let padding = usize::from(u16::from_be_bytes([size[0], size[1]]));
         if padding < TAG_LEN + 1 {
             return Err(handshake_failed("invalid VLESS server padding length"));
@@ -196,4 +198,12 @@ impl Encryption {
         }
         Ok(Stream::wrap(transport, key, reader, writer))
     }
+}
+
+fn closed() -> Error {
+    AnywhereError::Proxy(
+        Wire::VlessEncryption,
+        ProxyError::ConnectionClosed { detail: None },
+    )
+    .into()
 }

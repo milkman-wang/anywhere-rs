@@ -142,12 +142,12 @@ impl Carrier {
         let mut stopped = self.stopped.subscribe();
         tokio::select! {
             biased;
-            _ = stopped.wait_for(|stopped| *stopped) => Err(closed()),
+            _ = stopped.wait_for(|stopped| *stopped) => Err(closed("mux client closed")),
             result = self.writer.get_or_try_init(|| async {
                 let connection = Box::pin(client.dial_vless_carrier(&self.config)).await.inspect_err(|e| self.shutdown(Err(e.clone()), None))?;
                 if self.state().closed || self.revision != self.dialer.certificate_policy().revision() {
                     connection.cancel();
-                    return Err(closed());
+                    return Err(closed("mux client closed"));
                 }
                 let (writer, outbound) = mpsc::unbounded_channel();
                 tokio::spawn(run(Arc::downgrade(self), connection, outbound, self.stopped.subscribe()));
@@ -308,7 +308,7 @@ impl Stream {
             self.write(None).await?;
         }
         if !self.is_connected() {
-            return Err(closed());
+            return Err(closed("mux stream closed"));
         }
         Ok(AnyProxyConnection::new(self))
     }
@@ -327,7 +327,7 @@ impl Stream {
             .borrow()
             .clone()
             .and_then(Result::err)
-            .unwrap_or_else(closed)
+            .unwrap_or_else(|| closed("mux stream closed"))
     }
 
     async fn enqueue(&self, payload: Option<Bytes>) -> Result<()> {
@@ -337,11 +337,14 @@ impl Stream {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| closed())?;
+            .map_err(|_| closed("mux client closed"))?;
         let (sent, receipt) = oneshot::channel();
         {
             let mut state = self.carrier.state();
-            let slot = state.streams.get_mut(&self.id).ok_or_else(closed)?;
+            let slot = state
+                .streams
+                .get_mut(&self.id)
+                .ok_or_else(|| closed("mux stream closed"))?;
             let mut frame = Frame::new(
                 self.id,
                 if slot.opened {
@@ -359,13 +362,13 @@ impl Stream {
             self.carrier
                 .writer
                 .get()
-                .ok_or_else(closed)?
+                .ok_or_else(|| closed("mux client closed"))?
                 .send(Write {
                     packet,
                     receipt: Some(sent),
                     _permit: Some(permit),
                 })
-                .map_err(|_| closed())?;
+                .map_err(|_| closed("mux client closed"))?;
             slot.opened = true;
         }
         receipt.await.unwrap_or_else(|_| Err(self.failure()))

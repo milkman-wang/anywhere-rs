@@ -20,7 +20,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 pub use descriptor::TunProvider;
 pub use metrics::{ConnectionMetrics, TrafficCounts, TrafficLedger};
 pub use network::{AndroidNetwork, Resolution};
-pub use records::{FlowProtocol, FlowRecord, FlowState, LogLevel, LogRecord};
+pub use records::{FlowProtocol, FlowRecord, FlowState, LogFrame, LogLevel, LogRecord};
 pub use tunnel::{AndroidTunnel, TunnelProfile, TunnelStats, start_tunnel};
 
 uniffi::setup_scaffolding!();

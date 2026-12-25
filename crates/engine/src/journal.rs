@@ -336,6 +336,12 @@ impl Meter<'_> {
         self.lock().report.udp_diagnostics = Some(diagnostics);
     }
 
+    /// The bytes uploaded, unless something came back.
+    pub fn unanswered(&self) -> Option<u64> {
+        let state = self.lock();
+        (state.report.replies == 0).then_some(state.report.uploaded_bytes)
+    }
+
     pub fn upload(&self, bytes: usize) {
         let mut state = self.lock();
         state.last = now();

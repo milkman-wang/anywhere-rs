@@ -11,10 +11,11 @@ use boring::pkey::{PKey, Public};
 use boring::x509::X509;
 
 use super::QuicConfig;
+use crate::LogScope;
 use crate::crypto::digest::constant_time_eq;
 use crate::crypto::ecdh::{self, Curve};
 use crate::crypto::signature::{self, ED25519};
-use crate::crypto::{random, x25519};
+use crate::crypto::{CryptoError, random, x25519};
 use crate::networking::protocols::tls::client_hello_builder::{
     QUIC_SIGNATURE_ALGORITHMS, build_quic_client_hello,
 };
@@ -23,6 +24,7 @@ use crate::networking::protocols::tls::key_derivation::{
     derive_resumed_handshake_secrets, export_keying_material, finished_verify_data,
     resumption_master_secret, resumption_psk,
 };
+use crate::utilities::log_buffer;
 
 const SERVER_HELLO: u8 = 2;
 const NEW_SESSION_TICKET: u8 = 4;
@@ -276,9 +278,12 @@ impl QuicTls {
     }
 
     fn keys(&self) -> Result<&HandshakeKeys, TlsError> {
-        self.keys
-            .as_ref()
-            .ok_or_else(|| failure(TlsAlert::INTERNAL_ERROR, "handshake secrets unavailable"))
+        self.keys.as_ref().ok_or_else(|| {
+            failure(
+                TlsAlert::INTERNAL_ERROR,
+                "handshake secrets unavailable at server Finished",
+            )
+        })
     }
 
     fn handle(
@@ -300,7 +305,14 @@ impl QuicTls {
                 self.new_session_ticket(body);
                 Ok(())
             }
-            _ => Ok(()),
+            _ => {
+                log_buffer::warning(
+                    LogScope::QUIC_TLS,
+                    format!("Unknown handshake message {kind}"),
+                    None,
+                );
+                Ok(())
+            }
         }
     }
 
@@ -310,15 +322,21 @@ impl QuicTls {
         actions: &mut Vec<HandshakeAction>,
     ) -> Result<(), TlsError> {
         if self.phase != Phase::ClientHelloSent {
-            return Err(unexpected(format!("ServerHello in phase {:?}", self.phase)));
+            return Err(unexpected(format!(
+                "ServerHello in phase {}",
+                phase_name(self.phase)
+            )));
         }
         if body.len() < 35 {
-            return Err(handshake_failure("ServerHello truncated"));
+            return Err(handshake_failure(format!(
+                "ServerHello truncated ({} bytes)",
+                body.len()
+            )));
         }
         let legacy_version = u16::from_be_bytes([body[0], body[1]]);
         if legacy_version != 0x0303 {
             return Err(handshake_failure(format!(
-                "ServerHello legacy version 0x{legacy_version:04x}"
+                "ServerHello legacy version 0x{legacy_version:04x} (expected 0x0303)"
             )));
         }
         if body[2..34] == HELLO_RETRY_REQUEST_RANDOM {
@@ -327,9 +345,10 @@ impl QuicTls {
             ));
         }
         if body[34] != 0 {
-            return Err(handshake_failure(
-                "ServerHello echoed a non-empty legacy session ID",
-            ));
+            return Err(handshake_failure(format!(
+                "ServerHello echoed non-empty legacy session ID ({} bytes)",
+                body[34]
+            )));
         }
         let mut offset = 35;
         let code = read_u16(body, offset)
@@ -385,34 +404,36 @@ impl QuicTls {
             }
         }
         if self.psk_accepted && self.offered.as_ref().map(|ticket| ticket.suite) != Some(suite) {
-            return Err(handshake_failure(
-                "PSK accepted with a cipher suite that differs from the ticket",
-            ));
+            return Err(handshake_failure(format!(
+                "PSK accepted but cipher suite 0x{code:04x} differs from ticket suite 0x{:04x}",
+                self.offered
+                    .as_ref()
+                    .map_or(0, |ticket| ticket.suite.code())
+            )));
         }
         let (group, key) = key_share
             .ok_or_else(|| handshake_failure("ServerHello missing key_share extension"))?;
         let shared = match group {
-            GROUP_X25519 => {
-                let public = key
-                    .try_into()
-                    .map_err(|_| handshake_failure("X25519 key share has the wrong length"))?;
-                x25519::key_agreement(&self.x25519.private_key, public)
-                    .map(|shared| shared.to_vec())
-            }
+            GROUP_X25519 => <&[u8; x25519::KEY_LEN]>::try_from(key)
+                .map_err(|_| CryptoError)
+                .and_then(|public| x25519::key_agreement(&self.x25519.private_key, public))
+                .map(|shared| shared.to_vec()),
             GROUP_SECP256R1 => self.p256.key_agreement(key),
             GROUP_X25519_MLKEM768 => {
-                let wrong_length =
-                    || handshake_failure("X25519MLKEM768 key share has the wrong length");
+                let wrong_length = || {
+                    handshake_failure(format!("X25519MLKEM768 key share has {} bytes", key.len()))
+                };
                 let (ciphertext, public) = key
                     .split_at_checked(Algorithm::MlKem768.ciphertext_bytes())
                     .ok_or_else(wrong_length)?;
                 let public = public.try_into().map_err(|_| wrong_length())?;
-                let mlkem = self
-                    .mlkem_private
+                self.mlkem_private
                     .decapsulate(ciphertext)
-                    .map_err(|_| handshake_failure("ML-KEM-768 decapsulation failed"))?;
-                x25519::key_agreement(&self.x25519.private_key, public)
-                    .map(|shared| [&mlkem[..], &shared[..]].concat())
+                    .map_err(|_| CryptoError)
+                    .and_then(|mlkem| {
+                        x25519::key_agreement(&self.x25519.private_key, public)
+                            .map(|shared| [&mlkem[..], &shared[..]].concat())
+                    })
             }
             _ => {
                 return Err(handshake_failure(format!(
@@ -420,7 +441,11 @@ impl QuicTls {
                 )));
             }
         }
-        .map_err(|_| handshake_failure(format!("key agreement failed (group 0x{group:04x})")))?;
+        .map_err(|error| {
+            handshake_failure(format!(
+                "key agreement failed (group 0x{group:04x}): {error}"
+            ))
+        })?;
 
         let psk = self
             .offered
@@ -489,19 +514,25 @@ impl QuicTls {
     }
 
     fn certificate_verify(&mut self, body: &[u8]) -> Result<(), TlsError> {
-        let algorithm =
-            read_u16(body, 0).ok_or_else(|| handshake_failure("CertificateVerify truncated"))?;
+        let truncated = || {
+            handshake_failure(format!(
+                "CertificateVerify truncated ({} bytes)",
+                body.len()
+            ))
+        };
+        let algorithm = read_u16(body, 0).ok_or_else(truncated)?;
         if !self.signature_algorithms().contains(&algorithm) {
             return Err(handshake_failure(format!(
                 "CertificateVerify uses signature algorithm 0x{algorithm:04x}"
             )));
         }
-        let length = usize::from(
-            read_u16(body, 2).ok_or_else(|| handshake_failure("CertificateVerify truncated"))?,
-        );
-        let signature = body
-            .get(4..4 + length)
-            .ok_or_else(|| handshake_failure("CertificateVerify signature truncated"))?;
+        let length = usize::from(read_u16(body, 2).ok_or_else(truncated)?);
+        let signature = body.get(4..4 + length).ok_or_else(|| {
+            handshake_failure(format!(
+                "CertificateVerify signature truncated ({length} bytes declared, {} bytes present)",
+                body.len() - 4
+            ))
+        })?;
         let transcript_len = self.transcript.len() - (body.len() + 4);
         self.certificate_verify = Some(CertificateVerify {
             transcript_len,
@@ -513,11 +544,18 @@ impl QuicTls {
 
     fn verify_signature(&self, key: Option<PKey<Public>>) -> Result<(), TlsError> {
         let keys = self.keys()?;
-        let proof = self
-            .certificate_verify
-            .as_ref()
-            .ok_or_else(|| certificate_failure("server sent no CertificateVerify"))?;
-        let key = key.ok_or_else(|| certificate_failure("server public key unavailable"))?;
+        let proof = self.certificate_verify.as_ref().ok_or_else(|| {
+            certificate_failure("CertificateVerify missing from a full handshake")
+        })?;
+        let key = key.ok_or_else(|| {
+            certificate_failure(if self.pin.is_some() {
+                "pinned server key is not an Ed25519 key"
+            } else if self.certificates.is_empty() {
+                "CertificateVerify missing from a full handshake"
+            } else {
+                "failed to extract the public key from the certificate"
+            })
+        })?;
         let mut content = vec![0x20u8; 64];
         content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
         content.extend_from_slice(
@@ -528,9 +566,11 @@ impl QuicTls {
         if signature::verify(&key, proof.algorithm, &content, &proof.signature) {
             Ok(())
         } else {
-            Err(certificate_failure(
-                "CertificateVerify signature does not verify",
-            ))
+            Err(certificate_failure(if self.pin.is_some() {
+                "CertificateVerify does not match the pinned server key"
+            } else {
+                "CertificateVerify failed (Signature verification failed)"
+            }))
         }
     }
 
@@ -540,7 +580,10 @@ impl QuicTls {
         actions: &mut Vec<HandshakeAction>,
     ) -> Result<(), TlsError> {
         if self.phase != Phase::ServerHelloReceived {
-            return Err(unexpected(format!("Finished in phase {:?}", self.phase)));
+            return Err(unexpected(format!(
+                "Finished in phase {}",
+                phase_name(self.phase)
+            )));
         }
         if let Some(pin) = self.pin {
             let mut spki = ED25519_SPKI_PREFIX.to_vec();
@@ -669,7 +712,7 @@ impl QuicTls {
 impl TlsProvider for QuicTls {
     fn start_handshake(&mut self, parameters: &[u8]) -> Result<Vec<HandshakeAction>, TlsError> {
         if self.phase != Phase::Initial {
-            return Err(unexpected("ClientHello already sent"));
+            return Err(unexpected("failed to build ClientHello"));
         }
         let now = Instant::now();
         let offered = self.cached_ticket(now);
@@ -717,7 +760,9 @@ impl TlsProvider for QuicTls {
             && buffered != level
         {
             return Err(unexpected(format!(
-                "handshake message split across encryption levels ({buffered:?} → {level:?})"
+                "handshake message split across encryption levels ({} → {})",
+                level_name(buffered),
+                level_name(level)
             )));
         }
         self.buffer_level = Some(level);
@@ -725,7 +770,10 @@ impl TlsProvider for QuicTls {
         let mut actions = Vec::new();
         while self.buffer.len() >= 4 {
             if self.awaiting_verification {
-                return Err(unexpected("handshake data after server Finished"));
+                return Err(unexpected(format!(
+                    "handshake data after server Finished at level {}",
+                    level_name(level)
+                )));
             }
             let kind = self.buffer[0];
             let length = usize::from(self.buffer[1]) << 16
@@ -734,14 +782,19 @@ impl TlsProvider for QuicTls {
             if length > MAX_MESSAGE_LEN {
                 return Err(failure(
                     TlsAlert::DECODE_ERROR,
-                    format!("handshake message too long (type {kind}, {length} bytes)"),
+                    format!(
+                        "handshake message too long (type {kind}, {length} bytes, level {})",
+                        level_name(level)
+                    ),
                 ));
             }
             if let Some(expected) = expected_level(kind)
                 && expected != level
             {
                 return Err(unexpected(format!(
-                    "handshake message type {kind} at {level:?}, expected {expected:?}"
+                    "handshake message type {kind} at level {}, expected {}",
+                    level_name(level),
+                    level_name(expected)
                 )));
             }
             if self.buffer.len() < 4 + length {
@@ -798,6 +851,23 @@ impl Drop for QuicTls {
         if !matches!(self.phase, Phase::Initial | Phase::Completed) {
             self.sessions.invalidate(&self.session_key);
         }
+    }
+}
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Initial => "initial",
+        Phase::ClientHelloSent => "clientHelloSent",
+        Phase::ServerHelloReceived => "serverHelloReceived",
+        Phase::Completed => "completed",
+    }
+}
+
+fn level_name(level: EncryptionLevel) -> &'static str {
+    match level {
+        EncryptionLevel::Initial => "initial",
+        EncryptionLevel::Handshake => "handshake",
+        EncryptionLevel::Application => "application",
     }
 }
 

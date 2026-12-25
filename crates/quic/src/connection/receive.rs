@@ -298,8 +298,13 @@ impl Connection {
             self.has_processed_initial_packet = true;
             self.active.connection_id.id = header.source_id;
         }
+        let disallowed = if header.packet_type == PacketType::Initial {
+            "frame not allowed in initial packet"
+        } else {
+            "frame not allowed in handshake packet"
+        };
         let is_ack_eliciting =
-            self.process_handshake_frames(&plaintext, level, arrival.received_at, now)?;
+            self.process_handshake_frames(&plaintext, level, disallowed, arrival.received_at, now)?;
         self.record_received(
             level,
             number,
@@ -353,6 +358,7 @@ impl Connection {
         &mut self,
         plaintext: &Bytes,
         level: EncryptionLevel,
+        disallowed: &'static str,
         received_at: Nanos,
         now: Nanos,
     ) -> Result<bool, TransportError> {
@@ -364,7 +370,7 @@ impl Connection {
                 return Err(TransportError::in_frame(
                     TransportErrorCode::PROTOCOL_VIOLATION,
                     frame.frame_type(),
-                    "frame not allowed before the handshake completes",
+                    disallowed,
                 ));
             }
             is_ack_eliciting |= frame.is_ack_eliciting();
@@ -656,8 +662,13 @@ impl Connection {
             }
         };
         if is_long {
-            let is_ack_eliciting =
-                self.process_handshake_frames(&plaintext, level, arrival.received_at, now)?;
+            let is_ack_eliciting = self.process_handshake_frames(
+                &plaintext,
+                level,
+                "frame not allowed in Handshake packet",
+                arrival.received_at,
+                now,
+            )?;
             self.record_received(
                 level,
                 number,

@@ -11,6 +11,7 @@ use super::tls12_key_derivation::{
     Tls12KeyExchange, extended_master_secret, finished_verify_data, key_block, master_secret,
 };
 use super::tls12_record::{RECORD_VERSION, Tls12Direction};
+use crate::Result;
 use crate::crypto::digest::constant_time_eq;
 use crate::crypto::ecdh::{self, Curve};
 use crate::crypto::signature::{
@@ -20,7 +21,6 @@ use crate::crypto::signature::{
 };
 use crate::crypto::{random, rsa, x25519};
 use crate::networking::transport::{ByteTransport, Dialer};
-use crate::{AnywhereError, Result, TlsError};
 
 const HANDSHAKE_CERTIFICATE: u8 = 0x0B;
 const HANDSHAKE_SERVER_KEY_EXCHANGE: u8 = 0x0C;
@@ -130,7 +130,8 @@ struct ServerChoice {
 
 impl ServerChoice {
     fn parse(server_hello: &[u8], offer: &ClientOffer) -> Result<Self> {
-        Self::read(server_hello, offer).ok_or_else(|| handshake_failed("malformed ServerHello"))?
+        Self::read(server_hello, offer)
+            .ok_or_else(|| handshake_failed("failed to parse ServerHello"))?
     }
 
     fn read(server_hello: &[u8], offer: &ClientOffer) -> Option<Result<Self>> {
@@ -142,13 +143,13 @@ impl ServerChoice {
         let code = cursor.u16()?;
         let compression = cursor.u8()?;
         if version != VERSION_TLS12 {
-            return Some(Err(AnywhereError::Tls(TlsError::UnsupportedVersion).into()));
+            return Some(Err(handshake_failed(format!(
+                "server selected unsupported TLS version 0x{version:x}"
+            ))));
         }
         let (marker, downgraded_to) = random[RANDOM_LEN - 8..].split_at(7);
         if offer.offers_tls13 && marker == DOWNGRADE_MARKER && downgraded_to[0] <= 1 {
-            return Some(Err(handshake_failed(
-                "ServerHello carries the TLS 1.3 downgrade marker",
-            )));
+            return Some(Err(handshake_failed("TLS 1.3 downgrade detected")));
         }
         if compression != 0 {
             return Some(Err(handshake_failed(format!(
@@ -271,12 +272,12 @@ impl<'a> ServerKeyExchange<'a> {
         };
         if curve_type != CURVE_TYPE_NAMED {
             return Err(handshake_failed(format!(
-                "ServerKeyExchange uses curve type {curve_type}"
+                "unsupported curve type {curve_type}"
             )));
         }
         let public_key = cursor
             .take(public_key_len)
-            .ok_or_else(|| handshake_failed("ServerKeyExchange truncated"))?;
+            .ok_or_else(|| handshake_failed("ServerKeyExchange public key truncated"))?;
         Ok(Self {
             group,
             public_key,
@@ -287,14 +288,12 @@ impl<'a> ServerKeyExchange<'a> {
 
     fn verify(&self, client_random: &[u8], server_random: &[u8], certificate: &[u8]) -> Result<()> {
         let mut cursor = Cursor(self.signature);
-        let mut read = || {
-            let algorithm = cursor.u16()?;
-            let signature_len = usize::from(cursor.u16()?);
-            Some((algorithm, cursor.take(signature_len)?))
+        let Some((algorithm, signature_len)) = cursor.u16().zip(cursor.u16()) else {
+            return Err(handshake_failed("ServerKeyExchange missing signature"));
         };
-        let Some((algorithm, signature)) = read() else {
-            return Err(handshake_failed("ServerKeyExchange carries no signature"));
-        };
+        let signature = cursor
+            .take(usize::from(signature_len))
+            .ok_or_else(|| handshake_failed("ServerKeyExchange signature truncated"))?;
         if !SERVER_KEY_EXCHANGE_SCHEMES.contains(&algorithm) {
             return Err(certificate_failed(format!(
                 "ServerKeyExchange uses signature scheme 0x{algorithm:04x}"
@@ -303,7 +302,7 @@ impl<'a> ServerKeyExchange<'a> {
         let content = [client_random, server_random, self.parameters].concat();
         if !verify_with_certificate(certificate, algorithm, &content, signature) {
             return Err(certificate_failed(
-                "ServerKeyExchange signature does not verify",
+                "ServerKeyExchange signature verification failed (Signature verification failed)",
             ));
         }
         Ok(())
@@ -339,7 +338,7 @@ impl<'a> ServerKeyExchange<'a> {
             }
             other => {
                 return Err(handshake_failed(format!(
-                    "server chose curve 0x{other:04x}"
+                    "unsupported ECDHE curve 0x{other:04x}"
                 )));
             }
         };
@@ -361,11 +360,11 @@ struct KeyExchange {
 fn rsa_key_exchange(certificates: &[Vec<u8>]) -> Result<KeyExchange> {
     let certificate = certificates
         .first()
-        .ok_or_else(|| handshake_failed("no server certificate for the RSA key exchange"))?;
+        .ok_or_else(|| handshake_failed("no server certificate for RSA key exchange"))?;
     let mut pre_master_secret = random::bytes(PRE_MASTER_SECRET_LEN);
     pre_master_secret[..2].copy_from_slice(&RECORD_VERSION);
     let encrypted = rsa::encrypt_to_certificate(certificate, &pre_master_secret)
-        .map_err(|_| handshake_failed("RSA key exchange failed"))?;
+        .map_err(|_| handshake_failed("RSA key exchange failed (RSA encryption failed)"))?;
     let mut body = Vec::with_capacity(2 + encrypted.len());
     body.extend_from_slice(&(encrypted.len() as u16).to_be_bytes());
     body.extend_from_slice(&encrypted);
@@ -387,7 +386,7 @@ fn exchange_keys(
             let exchange = ServerKeyExchange::parse(body)?;
             if verify {
                 let certificate = flight.certificates.first().ok_or_else(|| {
-                    handshake_failed("no server certificate for ServerKeyExchange")
+                    handshake_failed("no server certificate for ServerKeyExchange verification")
                 })?;
                 exchange.verify(&offer.random, &choice.random, certificate)?;
             }
@@ -395,7 +394,7 @@ fn exchange_keys(
         }
         (None, Tls12KeyExchange::Rsa) => rsa_key_exchange(&flight.certificates),
         (None, Tls12KeyExchange::Ecdhe) => Err(handshake_failed(
-            "missing ServerKeyExchange for an ECDHE cipher suite",
+            "ECDHE cipher suite without ServerKeyExchange",
         )),
     }
 }
@@ -428,7 +427,7 @@ async fn read_server_finished<T: ByteTransport>(
                 &suite.transcript_hash(transcript),
             );
             if !constant_time_eq(&message[4..], &expected) {
-                return Err(handshake_failed("server Finished does not verify"));
+                return Err(handshake_failed("server Finished verification failed"));
             }
             if !messages.is_empty() {
                 return Err(handshake_failed("data follows the server Finished"));
@@ -454,7 +453,7 @@ async fn read_server_finished<T: ByteTransport>(
                 let mut opened = record;
                 ingress
                     .open(&header, &mut opened)
-                    .map_err(|_| handshake_failed("handshake record failed to authenticate"))?;
+                    .map_err(|_| handshake_failed("record decryption failed"))?;
                 if header[0] == CONTENT_ALERT {
                     return Err(alert(&opened));
                 }
@@ -484,6 +483,7 @@ pub(super) async fn perform<T: ByteTransport>(
     let hash = suite.prf_hash();
     let mut transcript = client_hello;
     transcript.extend_from_slice(server_hello);
+    reader.closed = "connection closed before the TLS 1.2 handshake completed";
     let flight = read_server_flight(&mut reader, messages, &mut transcript).await?;
 
     if let Some((dialer, server_name)) = verification {
@@ -550,6 +550,7 @@ pub(super) async fn perform<T: ByteTransport>(
     egress.seal(&finished, CONTENT_HANDSHAKE, &mut flight)?;
     reader.transport.send(Bytes::from(flight)).await?;
 
+    reader.closed = "connection closed before server Finished";
     read_server_finished(&mut reader, &mut ingress, &mut transcript, suite, &master).await?;
 
     Ok(Tls12Established {

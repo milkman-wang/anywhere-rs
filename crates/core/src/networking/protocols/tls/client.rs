@@ -14,7 +14,7 @@ use super::key_derivation::{
     HELLO_RETRY_REQUEST_RANDOM, Tls13CipherSuite, derive_application_secrets,
     derive_handshake_secrets, finished_verify_data,
 };
-use super::reality::RealityClient;
+use super::reality::{RealityClient, reality_failure};
 use super::record_connection::{
     CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
     Direction, RECORD_HEADER_LEN, TlsRecordConnection,
@@ -25,7 +25,8 @@ use crate::crypto::signature::{ED25519, TLS13_HANDSHAKE_SCHEMES, verify_with_cer
 use crate::crypto::{random, x25519};
 use crate::models::{TlsConfiguration, TlsVersion};
 use crate::networking::transport::{ByteTransport, DialResolution, Dialer, TcpTransport};
-use crate::{AnywhereError, EchError, Error, LogScope, Result, TlsError, Traced};
+use crate::utilities::log_buffer;
+use crate::{AnywhereError, EchError, Error, LogScope, RealityError, Result, TlsError, Traced};
 
 pub(super) const HANDSHAKE_SERVER_HELLO: u8 = 0x02;
 pub(super) const HANDSHAKE_ENCRYPTED_EXTENSIONS: u8 = 0x08;
@@ -41,6 +42,7 @@ pub(super) const GROUP_X25519: u16 = 0x001D;
 pub(super) const GROUP_X25519_MLKEM768: u16 = 0x11EC;
 const VERSION_TLS13: u16 = 0x0304;
 const MAX_HANDSHAKE_RECORD: usize = 16384 + 256;
+const MAX_SERVER_HELLO_FLIGHT: usize = 128 * 1024;
 const MAX_CERTIFICATE_LEN: usize = 1 << 24;
 const MAX_REALITY_HANDSHAKE: usize = 256 * 1024;
 const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
@@ -50,6 +52,14 @@ pub(super) fn handshake_failed(detail: impl Into<String>) -> Error {
         detail: detail.into(),
     })
     .into()
+}
+
+fn missing_certificate(reality: bool) -> Error {
+    if reality {
+        reality_failure(RealityError::AuthenticationFailed)
+    } else {
+        certificate_failed("no server certificates received")
+    }
 }
 
 pub(super) fn certificate_failed(detail: impl Into<String>) -> Error {
@@ -161,18 +171,16 @@ impl TlsClient {
             && negotiated < minimum
         {
             return Err(handshake_failed(format!(
-                "negotiated {} is below minimum {}",
-                negotiated.display_name(),
-                minimum.display_name()
+                "server selected {}, below the configured minimum",
+                negotiated.display_name()
             )));
         }
         if let Some(maximum) = self.configuration.max_version
             && negotiated > maximum
         {
             return Err(handshake_failed(format!(
-                "negotiated {} exceeds maximum {}",
-                negotiated.display_name(),
-                maximum.display_name()
+                "server selected {}, above the configured maximum",
+                negotiated.display_name()
             )));
         }
         Ok(())
@@ -260,6 +268,8 @@ impl TlsClient {
         let mut reader = RecordReader {
             transport,
             buffer: BytesMut::new(),
+            received: 0,
+            closed: "connection closed before ServerHello",
         };
 
         let mut plaintext = Vec::new();
@@ -268,8 +278,10 @@ impl TlsClient {
             let body = &record[RECORD_HEADER_LEN..];
             match record[0] {
                 CONTENT_HANDSHAKE => {
-                    if plaintext.len() + body.len() > 128 * 1024 {
-                        return Err(handshake_failed("oversized ServerHello"));
+                    if plaintext.len() + body.len() > MAX_SERVER_HELLO_FLIGHT {
+                        return Err(handshake_failed(format!(
+                            "handshake flight exceeds {MAX_SERVER_HELLO_FLIGHT} bytes"
+                        )));
                     }
                     plaintext.extend_from_slice(body);
                 }
@@ -333,6 +345,11 @@ impl TlsClient {
             derive_handshake_secrets(suite, &shared_secret, &suite.transcript_hash(&transcript));
         let mut server = Direction::new(suite, secrets.server_traffic_secret.clone())?;
 
+        reader.closed = if reality.is_some() {
+            "connection closed before server Finished"
+        } else {
+            "connection closed before the TLS 1.3 handshake completed"
+        };
         let mut messages = plaintext;
         let mut certificates: Vec<Vec<u8>> = Vec::new();
         let mut negotiated_alpn = None;
@@ -355,21 +372,19 @@ impl TlsClient {
                         }
                         let decompressed;
                         let certificate_body = if message[0] == HANDSHAKE_COMPRESSED_CERTIFICATE {
-                            let max_len = if reality.is_some() {
-                                MAX_REALITY_HANDSHAKE
+                            let (max_len, scope) = if reality.is_some() {
+                                (MAX_REALITY_HANDSHAKE, LogScope::REALITY)
                             } else {
-                                MAX_CERTIFICATE_LEN
+                                (MAX_CERTIFICATE_LEN, LogScope::TLS)
                             };
-                            decompressed =
-                                decompress_certificate(body, max_len).ok_or_else(|| {
-                                    certificate_failed("invalid compressed certificate")
-                                })?;
+                            decompressed = decompress_certificate(body, max_len, scope)
+                                .ok_or_else(|| missing_certificate(reality.is_some()))?;
                             &decompressed[..]
                         } else {
                             body
                         };
                         certificates = parse_certificate_message(certificate_body)
-                            .ok_or_else(|| certificate_failed("malformed Certificate message"))?;
+                            .ok_or_else(|| missing_certificate(reality.is_some()))?;
                     }
                     HANDSHAKE_CERTIFICATE_VERIFY => {
                         if certificates.is_empty() || certificate_verify.is_some() {
@@ -377,7 +392,11 @@ impl TlsClient {
                         }
                         certificate_verify = Some(
                             CertificateVerify::parse(body, suite.transcript_hash(&transcript))
-                                .ok_or_else(|| certificate_failed("malformed CertificateVerify"))?,
+                                .ok_or_else(|| {
+                                    certificate_failed(
+                                        "CertificateVerify missing from a full handshake",
+                                    )
+                                })?,
                         );
                     }
                     HANDSHAKE_FINISHED => {
@@ -387,7 +406,7 @@ impl TlsClient {
                             &suite.transcript_hash(&transcript),
                         );
                         if !constant_time_eq(body, &expected) {
-                            return Err(handshake_failed("server Finished does not verify"));
+                            return Err(handshake_failed("server Finished verification failed"));
                         }
                         transcript.extend_from_slice(&message);
                         break 'flight;
@@ -407,14 +426,16 @@ impl TlsClient {
                     let mut opened = record;
                     let inner = server
                         .open(&header, &mut opened)
-                        .map_err(|_| handshake_failed("handshake record failed to authenticate"))?;
+                        .map_err(|_| handshake_failed("record decryption failed"))?;
                     match inner {
                         CONTENT_HANDSHAKE => {
                             if reality.is_some()
                                 && transcript.len() + messages.len() + opened.len()
                                     > MAX_REALITY_HANDSHAKE
                             {
-                                return Err(handshake_failed("oversized Reality handshake"));
+                                return Err(handshake_failed(format!(
+                                    "handshake flight exceeds {MAX_REALITY_HANDSHAKE} bytes"
+                                )));
                             }
                             messages.extend_from_slice(&opened);
                         }
@@ -438,9 +459,11 @@ impl TlsClient {
         if authentication.is_some() || !self.skips_verification() {
             let leaf = certificates
                 .first()
-                .ok_or_else(|| certificate_failed("no server certificates received"))?;
+                .ok_or_else(|| missing_certificate(authentication.is_some()))?;
             let schemes: &[u16] = if let Some(auth) = authentication {
-                auth.verify(leaf)?;
+                if !auth.verify(leaf) {
+                    return Err(reality_failure(RealityError::AuthenticationFailed));
+                }
                 &[ED25519]
             } else {
                 self.dialer
@@ -448,8 +471,9 @@ impl TlsClient {
                     .map_err(certificate_failed)?;
                 &TLS13_HANDSHAKE_SCHEMES
             };
-            let proof = certificate_verify
-                .ok_or_else(|| certificate_failed("server sent no CertificateVerify"))?;
+            let proof = certificate_verify.ok_or_else(|| {
+                certificate_failed("CertificateVerify missing from a full handshake")
+            })?;
             proof.verify(leaf, schemes)?;
         }
         if let Some(rejection) = ech_rejection.and_then(ech::EchClientContext::rejection) {
@@ -516,6 +540,8 @@ enum Handshake {
 pub(super) struct RecordReader<'a, T> {
     pub(super) transport: &'a T,
     pub(super) buffer: BytesMut,
+    pub(super) received: usize,
+    pub(super) closed: &'static str,
 }
 
 impl<T: ByteTransport> RecordReader<'_, T> {
@@ -525,7 +551,7 @@ impl<T: ByteTransport> RecordReader<'_, T> {
                 let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
                 if length > MAX_HANDSHAKE_RECORD {
                     return Err(handshake_failed(format!(
-                        "record of {length} bytes exceeds the limit"
+                        "record overflow ({length} bytes)"
                     )));
                 }
                 if self.buffer.len() >= RECORD_HEADER_LEN + length {
@@ -533,8 +559,17 @@ impl<T: ByteTransport> RecordReader<'_, T> {
                 }
             }
             match self.transport.receive().await? {
-                Some(data) => self.buffer.extend_from_slice(&data),
-                None => return Err(handshake_failed("connection closed during handshake")),
+                Some(data) => {
+                    self.received += data.len();
+                    self.buffer.extend_from_slice(&data);
+                }
+                None => {
+                    return Err(handshake_failed(if self.received < RECORD_HEADER_LEN {
+                        "no response from server"
+                    } else {
+                        self.closed
+                    }));
+                }
             }
         }
     }
@@ -630,7 +665,7 @@ impl<'a> ServerHello<'a> {
         if message.first() != Some(&HANDSHAKE_SERVER_HELLO) {
             return Err(handshake_failed("server did not answer with a ServerHello"));
         }
-        Self::read(&message[4..]).ok_or_else(|| handshake_failed("malformed ServerHello"))?
+        Self::read(&message[4..]).ok_or_else(|| handshake_failed("failed to parse ServerHello"))?
     }
 
     fn read(body: &'a [u8]) -> Option<Result<Self>> {
@@ -747,7 +782,7 @@ fn parse_certificate_message(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(certificates)
 }
 
-fn decompress_certificate(body: &[u8], limit: usize) -> Option<Vec<u8>> {
+fn decompress_certificate(body: &[u8], limit: usize, scope: LogScope) -> Option<Vec<u8>> {
     let mut cursor = Cursor(body);
     let algorithm = cursor.u16()?;
     let uncompressed_len = cursor.u24()?;
@@ -759,19 +794,34 @@ fn decompress_certificate(body: &[u8], limit: usize) -> Option<Vec<u8>> {
     let output = match algorithm {
         0x0001 => {
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, uncompressed_len)
-                .ok()?
+                .ok()
         }
         0x0002 => {
             let mut output = Vec::with_capacity(uncompressed_len);
             brotli_decompressor::Decompressor::new(compressed, 4096)
                 .take(uncompressed_len as u64 + 1)
                 .read_to_end(&mut output)
-                .ok()?;
-            output
+                .ok()
+                .map(|_| output)
         }
-        _ => return None,
+        _ => {
+            log_buffer::warning(
+                scope,
+                format!("Unsupported certificate compression 0x{algorithm:04x}"),
+                None,
+            );
+            return None;
+        }
     };
-    (output.len() == uncompressed_len).then_some(output)
+    let output = output.filter(|output| output.len() == uncompressed_len);
+    if output.is_none() {
+        log_buffer::warning(
+            scope,
+            format!("Certificate decompression failed for 0x{algorithm:04x}"),
+            None,
+        );
+    }
+    output
 }
 
 struct CertificateVerify {
@@ -806,7 +856,7 @@ impl CertificateVerify {
         content.extend_from_slice(&self.transcript_hash);
         if !verify_with_certificate(certificate, self.algorithm, &content, &self.signature) {
             return Err(certificate_failed(
-                "CertificateVerify signature does not verify",
+                "CertificateVerify failed (Signature verification failed)",
             ));
         }
         Ok(())

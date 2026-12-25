@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::protocol::{CLOSE_OK, MAX_FLOW, MAX_PACKET, Target, fragments};
 use super::session::Reservation;
-use super::{closed, violation};
+use super::{closed, error, violation};
 use crate::networking::protocols::core::ProxyConnection;
 use crate::networking::protocols::quic::QuicStream;
 use crate::{AnywhereError, ProxyError, QuicError, Result};
@@ -50,7 +50,7 @@ impl Default for Routes {
 impl Routes {
     fn register(&mut self, flow: u32) -> Result<mpsc::Receiver<Packet>> {
         if self.flows.len() >= MAX_FLOWS || self.flows.contains_key(&flow) {
-            return Err(violation("UDP flow limit"));
+            return Err(error(ProxyError::FlowRejected { code: 2 }));
         }
         let (tx, rx) = mpsc::channel(64);
         self.flows.insert(flow, tx);
@@ -261,7 +261,7 @@ impl ProxyConnection for UdpFlow {
                     self.cancel();
                     return match result? {
                         None => Ok(None),
-                        Some(_) => Err(violation("unexpected UDP control data")),
+                        Some(_) => Err(violation("unexpected UDP control stream data")),
                     };
                 }
                 packet = inbox.recv() => {

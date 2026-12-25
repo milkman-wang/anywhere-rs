@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
@@ -527,9 +527,6 @@ impl Relay {
         error: &Error,
         meter: &Meter<'_>,
     ) {
-        if error.root().is_peer_close() {
-            return;
-        }
         if let Some(entry) = LogEntry::failure(
             scope,
             message,
@@ -553,6 +550,32 @@ impl Relay {
         meter: &Meter<'_>,
     ) {
         self.report(scope, LogLevel::Error, message, endpoint, error, meter);
+    }
+
+    /// Reports what ended a connection, unless its peer closed it.
+    pub fn report_broken(
+        &self,
+        scope: LogScope,
+        message: &str,
+        endpoint: &str,
+        error: &Error,
+        meter: &Meter<'_>,
+    ) {
+        if !error.root().is_peer_close() {
+            self.report_failure(scope, message, endpoint, error, meter);
+        }
+    }
+
+    pub fn warn_unanswered(&self, scope: LogScope, endpoint: &str, meter: &Meter<'_>) {
+        self.log(LogEntry {
+            subject: Some(endpoint.to_owned()),
+            request: Some(meter.id()),
+            ..LogEntry::new(
+                LogLevel::Warning,
+                scope,
+                "Proxy closed the connection without a reply",
+            )
+        });
     }
 
     pub fn warn_failure(
@@ -1010,6 +1033,7 @@ impl Relay {
                 return;
             }
         }
+        let closed = AtomicBool::new(false);
         let upload = async {
             let mut buffer = bytes::BytesMut::new();
             loop {
@@ -1032,7 +1056,8 @@ impl Relay {
                 };
                 let len = data.len();
                 if let Err(error) = remote.send(data).await {
-                    self.report_failure(LogScope::TCP, "Send failed", &endpoint, &error, meter);
+                    closed.store(error.root().is_peer_close(), Relaxed);
+                    self.report_broken(LogScope::TCP, "Send failed", &endpoint, &error, meter);
                     return false;
                 }
                 if let Inbound::Tun(tun) = stream {
@@ -1060,10 +1085,12 @@ impl Relay {
                 let data = match remote.receive().await {
                     Ok(Some(data)) => data,
                     Ok(None) => {
+                        closed.store(true, Relaxed);
                         return stream.finish().await;
                     }
                     Err(error) => {
-                        self.report_failure(
+                        closed.store(error.root().is_peer_close(), Relaxed);
+                        self.report_broken(
                             LogScope::TCP,
                             "Receive failed",
                             &endpoint,
@@ -1190,6 +1217,17 @@ impl Relay {
                 ended
             }
         };
+        // Servers such as Trojan's answer a wrong password like this. A client may also leave a
+        // connection that it never used.
+        let unused = matches!(first, Some((true, true)));
+        if closed.load(Relaxed)
+            && matches!(remote, Connection::Proxy(_))
+            && meter
+                .unanswered()
+                .is_some_and(|uploaded| uploaded > 0 || !unused)
+        {
+            self.warn_unanswered(LogScope::TCP, &endpoint, meter);
+        }
         if clean {
             if let Inbound::Tun(tun) = stream {
                 tun.shutdown_write();
@@ -1278,7 +1316,7 @@ impl Relay {
                 }
                 Ok(available) => available,
                 Err(error) => {
-                    self.report_failure(LogScope::TCP, "Receive failed", endpoint, &error, meter);
+                    self.report_broken(LogScope::TCP, "Receive failed", endpoint, &error, meter);
                     return false;
                 }
             };
@@ -1306,7 +1344,7 @@ impl Relay {
                 }
                 Err(Fill::Stack) => return false,
                 Err(Fill::Remote(error)) => {
-                    self.report_failure(LogScope::TCP, "Receive failed", endpoint, &error, meter);
+                    self.report_broken(LogScope::TCP, "Receive failed", endpoint, &error, meter);
                     return false;
                 }
             }

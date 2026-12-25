@@ -76,7 +76,9 @@ impl Client {
 
     pub async fn request(&self, request: Request<()>, end_stream: bool) -> Result<Stream> {
         if !self.is_ready() {
-            return Err(closed());
+            return Err(error(ProxyError::ConnectionClosed {
+                detail: Some("session closed".into()),
+            }));
         }
         let mut sender = self
             .0

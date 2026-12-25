@@ -1,10 +1,14 @@
 use bytes::Bytes;
 
-use super::{RfcConfiguration, error};
+use super::RfcConfiguration;
 use crate::networking::protocols::core::{AnyProxyConnection, Handshake};
-use crate::{Error, ProxyError, Result};
+use crate::{AnywhereError, Error, ProxyError, Result, Wire};
 
 const MAX_HEADER_LEN: usize = 16 * 1024;
+
+fn error(reason: ProxyError) -> Error {
+    AnywhereError::Proxy(Wire::Http11, reason).into()
+}
 
 fn failed(detail: &str) -> Error {
     error(ProxyError::HandshakeFailed {
@@ -49,44 +53,51 @@ pub(super) async fn establish(mut stream: Handshake, request: Bytes) -> Result<A
                 }
                 _ => {
                     return Err(error(ProxyError::TunnelRejected {
-                        detail: format!(
-                            "HTTP/1.1 CONNECT rejected: {status} {}",
-                            reason.unwrap_or_default()
-                        )
-                        .trim_end()
-                        .into(),
+                        detail: match reason {
+                            Some(reason) => format!("CONNECT rejected: {status} {reason}"),
+                            None => format!("CONNECT rejected: {status}"),
+                        },
                     }));
                 }
             }
         }
         if buffer.len() >= remaining {
-            return Err(failed("CONNECT response headers exceed 16 KiB"));
+            return Err(failed(&format!(
+                "CONNECT response head exceeded {MAX_HEADER_LEN} bytes"
+            )));
         }
         scan = buffer.len().saturating_sub(3);
-        stream.read_more().await?;
+        stream
+            .read_more_or(|| failed("proxy closed before completing the CONNECT response"))
+            .await?;
     }
 }
 
 fn parse_status(head: &[u8]) -> Result<(u16, Option<String>)> {
-    let malformed = || failed("malformed CONNECT status line");
+    let malformed = |line: &[u8]| {
+        failed(&format!(
+            "malformed CONNECT status line ({})",
+            String::from_utf8_lossy(line)
+        ))
+    };
     let end = head
         .windows(2)
         .position(|w| w == b"\r\n")
-        .ok_or_else(malformed)?;
+        .ok_or_else(|| malformed(head))?;
     let line = &head[..end];
     let status = line
         .strip_prefix(b"HTTP/1.1 ")
         .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
-        .ok_or_else(malformed)?;
+        .ok_or_else(|| malformed(line))?;
     let [a @ b'1'..=b'5', b @ b'0'..=b'9', c @ b'0'..=b'9', rest @ ..] = status else {
-        return Err(malformed());
+        return Err(malformed(line));
     };
     let reason = match rest {
         [] | [b' '] => None,
         [b' ', reason @ ..] if !reason.iter().any(u8::is_ascii_control) => {
             Some(String::from_utf8_lossy(reason).into_owned())
         }
-        _ => return Err(malformed()),
+        _ => return Err(malformed(line)),
     };
     Ok((
         u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0'),

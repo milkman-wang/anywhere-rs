@@ -41,7 +41,7 @@ impl Routes {
         }
         if !session.0.udp_supported || session.0.quic.max_datagram_payload_size() == 0 {
             return Err(error(ProxyError::Unsupported {
-                feature: "UDP relay".into(),
+                feature: "UDP".into(),
             }));
         }
         if self.senders.len() >= 1024 {

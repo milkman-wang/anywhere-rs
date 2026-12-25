@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -16,11 +17,11 @@ use super::stream::StreamState;
 use super::tls::HandshakeInfo;
 use super::{connection_error, handshake_error, quic_error};
 use crate::networking::transport::{DatagramTransport, Dialer, RawBatch};
-use crate::utilities::monotonic_clock;
 use crate::utilities::timing::{
     DeadlineRegistration, DeadlineSource, DeadlineTimer, TickScheduler,
 };
-use crate::{Error, QuicError, Result};
+use crate::utilities::{log_buffer, monotonic_clock};
+use crate::{AnywhereError, Error, LogScope, QuicError, Result};
 
 const MAX_UNACCEPTED: usize = 1024;
 const MAX_RECEIVED_DATAGRAMS: usize = 256;
@@ -84,6 +85,8 @@ pub(super) struct Shared {
     timer: DeadlineTimer,
     coarse: Option<DeadlineRegistration>,
     shutdown: Notify,
+    server_name: String,
+    datagram_overflow: AtomicBool,
 }
 
 pub(super) fn timestamp() -> Instant {
@@ -95,6 +98,7 @@ impl Shared {
         engine: Connection,
         handshake: Arc<HandshakeInfo>,
         network: Option<Network>,
+        server_name: String,
     ) -> Arc<Self> {
         Arc::new_cyclic(|shared: &Weak<Self>| Self {
             state: Mutex::new(State {
@@ -125,7 +129,19 @@ impl Shared {
             timer: DeadlineTimer::new(),
             coarse: TickScheduler::shared().map(|scheduler| scheduler.register(shared.clone())),
             shutdown: Notify::new(),
+            server_name,
+            datagram_overflow: AtomicBool::new(false),
         })
+    }
+
+    pub fn note_datagram_overflow(&self) {
+        if !self.datagram_overflow.swap(true, Ordering::Relaxed) {
+            log_buffer::warning(
+                LogScope::QUIC,
+                "Datagram queue full",
+                Some(self.server_name.clone()),
+            );
+        }
     }
 
     pub fn now(&self) -> Instant {
@@ -294,7 +310,10 @@ impl Shared {
                 }
                 Event::PathValidationFailed(path) | Event::PathValidationAborted(path) => {
                     if let Some(network) = &mut session.network {
-                        network.finish(path, Err(connection_error("path validation failed")))?;
+                        network.finish(
+                            path,
+                            Err(connection_error("migration path validation failed")),
+                        )?;
                     }
                 }
             }
@@ -547,7 +566,7 @@ impl DeadlineSource for Shared {
 fn closed(reason: CloseReason, established: bool) -> Error {
     match reason {
         CloseReason::HandshakeTimeout | CloseReason::IdleTimeout => quic_error(QuicError::TimedOut),
-        CloseReason::Tls(_) => handshake_error(reason),
+        CloseReason::Tls(error) => tls_failure(&error),
         _ if !established => handshake_error(reason),
         CloseReason::PeerApplicationError { code: 0, .. }
         | CloseReason::PeerTransportError {
@@ -556,6 +575,12 @@ fn closed(reason: CloseReason, established: bool) -> Error {
         } => quic_error(QuicError::Closed { graceful: true }),
         _ => connection_error(reason),
     }
+}
+
+fn tls_failure(error: &TlsError) -> Error {
+    let detail =
+        std::error::Error::source(error).map_or_else(|| error.to_string(), ToString::to_string);
+    AnywhereError::Tls(crate::TlsError::HandshakeFailed { detail }).into()
 }
 
 #[cfg(test)]
@@ -614,7 +639,7 @@ mod tests {
             Box::new(tls),
             timestamp(),
         );
-        let shared = Shared::new(engine, info, None);
+        let shared = Shared::new(engine, info, None, "localhost".into());
         let carrier = Carrier::Fixed(Busy);
         tokio::select! {
             biased;

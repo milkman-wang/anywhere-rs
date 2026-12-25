@@ -98,15 +98,18 @@ fn open_cbc(
     }
     if !body.len().is_multiple_of(BLOCK_LEN) {
         return Err(record_error(TlsRecordError::Malformed {
-            detail: "CBC record is not a whole number of blocks".into(),
+            detail: "CBC ciphertext not block-aligned".into(),
         }));
     }
     let (iv, ciphertext) = body.split_at(BLOCK_LEN);
     let mut iv_block = [0u8; BLOCK_LEN];
     iv_block.copy_from_slice(iv);
     let mut plaintext = Vec::with_capacity(ciphertext.len() + BLOCK_LEN);
-    cbc::decrypt_append(key, &iv_block, ciphertext, &mut plaintext)
-        .map_err(|_| record_error(TlsRecordError::MacVerificationFailed))?;
+    cbc::decrypt_append(key, &iv_block, ciphertext, &mut plaintext).map_err(|_| {
+        record_error(TlsRecordError::Malformed {
+            detail: "CBC decryption failed".into(),
+        })
+    })?;
 
     let (padding, padding_good) = padding_to_remove(&plaintext);
     let content_len = (plaintext.len() - mac_len).wrapping_sub(padding);

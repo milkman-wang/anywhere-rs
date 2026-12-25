@@ -208,7 +208,7 @@ impl Reader {
             // sing-box pads full blocks beyond 8192 bytes.
             if command > DIRECT {
                 return Err(error(ProxyError::ProtocolViolation {
-                    detail: "invalid Vision block".into(),
+                    detail: "invalid Vision padding command".into(),
                 }));
             }
             if self.buffer.len() < 5 + len + padding {

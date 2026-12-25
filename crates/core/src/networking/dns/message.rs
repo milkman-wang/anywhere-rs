@@ -14,7 +14,7 @@ const HEADER: usize = 12;
 const UDP_PAYLOAD: u16 = 1232;
 
 pub fn build_query(domain: &str, qtype: u16, id: u16) -> Result<Vec<u8>> {
-    let name = normalized_host(domain).ok_or_else(|| failed(domain, "invalid DNS name"))?;
+    let name = normalized_host(domain).ok_or_else(|| failed(domain, "name not encodable"))?;
     let mut packet = Vec::with_capacity(name.len() + 32);
     for field in [id, 0x0100, 1, 0, 0, u16::from(qtype == TYPE_HTTPS)] {
         packet.extend(field.to_be_bytes());

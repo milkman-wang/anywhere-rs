@@ -38,7 +38,10 @@ impl Target {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
-        if bare.is_empty() || host.len() > 255 || port == 0 {
+        if host.len() > 255 {
+            return Err(invalid("destination host exceeds 255 bytes"));
+        }
+        if bare.is_empty() || port == 0 {
             return Err(invalid("invalid mux destination"));
         }
         let mut address = BytesMut::with_capacity(host.len() + 2);

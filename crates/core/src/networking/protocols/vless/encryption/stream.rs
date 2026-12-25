@@ -199,7 +199,11 @@ impl Reader {
                 if self.resumed.is_some() {
                     return Err(handshake_failed("new handshake needed"));
                 }
-                return Err(violation("invalid encrypted VLESS record header"));
+                return Err(violation(&if self.buffer[..3] == [23, 3, 3] {
+                    format!("record length {length} out of range")
+                } else {
+                    format!("unexpected record prefix {:?}", &self.buffer[..3])
+                }));
             }
             self.pending = HEADER + length;
         }

@@ -6,7 +6,7 @@ mod session;
 mod stream;
 mod udp;
 
-use crate::{AnywhereError, Error, ProxyError, Wire};
+use crate::{AnywhereError, Error, ProxyError, TlsError, Wire};
 
 pub use configuration::{
     APPLICATION_PROTOCOL, NowhereConfiguration, NowhereMorphCipher, NowhereMorphGrade,
@@ -33,4 +33,11 @@ fn invalid(detail: &str) -> Error {
 
 fn closed() -> Error {
     error(ProxyError::StreamClosed)
+}
+
+fn unnegotiated() -> Error {
+    AnywhereError::Tls(TlsError::HandshakeFailed {
+        detail: "portal did not negotiate the Nowhere application protocol".into(),
+    })
+    .into()
 }

@@ -87,6 +87,20 @@ impl DnsUpstream {
         Some(Self::Doh(doh_uri(url.trim())?.to_string()))
     }
 
+    pub(super) fn description(&self) -> String {
+        match self {
+            Self::System => "system".into(),
+            Self::Udp(addr) => addr.to_string(),
+            Self::Dot { host, .. } => format!("DoT {host}"),
+            Self::Doh(url) => format!(
+                "DoH {}",
+                doh_uri(url)
+                    .and_then(|uri| uri.host().map(str::to_owned))
+                    .unwrap_or_else(|| "?".into())
+            ),
+        }
+    }
+
     pub(super) fn endpoint_name(&self) -> Option<String> {
         match self {
             Self::Doh(url) => normalized_host(bare(doh_uri(url)?.host()?)),
@@ -111,7 +125,7 @@ impl DnsUpstream {
         let question = DnsQuestion::parse(&packet)?;
         let exchange = async {
             match self {
-                Self::System => Err(failed(host, "system resolver does not expose DNS packets")),
+                Self::System => Err(failed(host, "no upstream configured")),
                 Self::Udp(addr) => udp(dialer, *addr, packet.clone()).await,
                 Self::Dot { host, port } => {
                     let stream = tls(dialer, host, *port, "dot", endpoints).await?;
@@ -119,7 +133,7 @@ impl DnsUpstream {
                 }
                 Self::Doh(url) => {
                     let uri = doh_uri(url).ok_or_else(|| failed(host, "invalid DoH endpoint"))?;
-                    doh(dialer, uri, packet.clone(), endpoints).await
+                    doh(dialer, host, uri, packet.clone(), endpoints).await
                 }
             }
         };
@@ -227,6 +241,7 @@ async fn tls(
 
 async fn doh(
     dialer: &Dialer,
+    name: &str,
     uri: Uri,
     packet: Bytes,
     endpoints: Option<&[IpAddr]>,
@@ -247,7 +262,10 @@ async fn doh(
     stream.send_data(packet, true).await?;
     let response = stream.response().await?;
     if response.status() != StatusCode::OK {
-        return Err(failed(host, format!("DoH status {}", response.status())));
+        return Err(failed(
+            name,
+            format!("DoH HTTP {}", response.status().as_u16()),
+        ));
     }
     let content_type = response
         .headers()

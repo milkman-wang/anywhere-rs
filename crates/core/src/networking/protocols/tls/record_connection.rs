@@ -12,7 +12,7 @@ use super::tls12_record::Tls12Direction;
 use crate::crypto::aead::{Aead, TAG_LEN};
 use crate::models::TlsVersion;
 use crate::networking::transport::{ByteTransport, MAX_RECEIVE_LEN, TcpDirection, TcpTransport};
-use crate::{AnywhereError, Error, Result, TlsError, TlsRecordError};
+use crate::{AnywhereError, Error, RealityError, Result, TlsError, TlsRecordError};
 
 pub(super) const CONTENT_CHANGE_CIPHER_SPEC: u8 = 0x14;
 pub(super) const CONTENT_ALERT: u8 = 0x15;
@@ -237,7 +237,7 @@ impl Ingress {
             let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
             if length > MAX_RECORD_CIPHERTEXT {
                 return Err(record_error(TlsRecordError::Malformed {
-                    detail: format!("record of {length} bytes exceeds the limit"),
+                    detail: format!("record overflow ({length} bytes)"),
                 }));
             }
             let total = RECORD_HEADER_LEN + length;
@@ -320,6 +320,7 @@ pub struct TlsRecordConnection<T> {
     egress: Mutex<Protection>,
     ingress: tokio::sync::Mutex<Ingress>,
     key_update_requested: AtomicBool,
+    reality: bool,
 }
 
 impl<T> std::fmt::Debug for TlsRecordConnection<T> {
@@ -392,7 +393,25 @@ impl<T: ByteTransport> TlsRecordConnection<T> {
             egress: Mutex::new(egress),
             ingress: tokio::sync::Mutex::new(Ingress::new(ingress, BytesMut::from(received))),
             key_update_requested: AtomicBool::new(false),
+            reality: false,
         }
+    }
+
+    pub(super) fn into_reality(mut self) -> Self {
+        self.reality = true;
+        self
+    }
+
+    fn decryption_error(&self, error: Error) -> Error {
+        if self.reality
+            && matches!(
+                error.root(),
+                AnywhereError::Tls(TlsError::Record(TlsRecordError::AuthenticationFailed))
+            )
+        {
+            return AnywhereError::Tls(TlsError::Reality(RealityError::DecryptionFailed)).into();
+        }
+        error
     }
 
     pub fn version(&self) -> TlsVersion {
@@ -519,7 +538,9 @@ impl<T: ByteTransport> ByteTransport for TlsRecordConnection<T> {
     async fn receive(&self) -> Result<Option<Bytes>> {
         let mut ingress = self.ingress.lock().await;
         loop {
-            let progress = ingress.process(&self.key_update_requested)?;
+            let progress = ingress
+                .process(&self.key_update_requested)
+                .map_err(|error| self.decryption_error(error))?;
             if self.key_update_requested.swap(false, Ordering::SeqCst) {
                 self.update_keys(false).await?;
             }

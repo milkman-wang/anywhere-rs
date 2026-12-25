@@ -2,9 +2,9 @@ use bytes::{Buf, Bytes, BytesMut};
 use http::{Request, StatusCode};
 use tokio::sync::Mutex;
 
-use super::{check_status, violation};
+use super::{error, upload_rejected, violation};
 use crate::networking::transport::{AnyByteTransport, ByteTransport};
-use crate::{Result, Traced, Wire};
+use crate::{ProxyError, Result, Traced, Wire};
 
 const MAX_HEAD: usize = 64 * 1024;
 
@@ -52,7 +52,7 @@ impl Exchange {
         self.reader
             .lock()
             .await
-            .headers(&self.transport, None)
+            .headers(&self.transport, false)
             .await
     }
 
@@ -60,7 +60,7 @@ impl Exchange {
         self.reader
             .lock()
             .await
-            .headers(&self.transport, Some("response read"))
+            .headers(&self.transport, true)
             .await
     }
 
@@ -121,9 +121,15 @@ impl Reader {
             Some(operation) => received.traced(Wire::XHttp, operation, None),
             None => received,
         };
-        let data = received?
-            .filter(|data| !data.is_empty())
-            .ok_or_else(|| violation("truncated HTTP/1.1 response"))?;
+        let data = received?.filter(|data| !data.is_empty()).ok_or_else(|| {
+            if matches!(self.body, Body::Pending) {
+                error(ProxyError::HandshakeFailed {
+                    detail: "empty response from server".into(),
+                })
+            } else {
+                violation("truncated HTTP/1.1 response")
+            }
+        })?;
         if self.buffer.is_empty() {
             self.buffer = data.into();
         } else {
@@ -138,6 +144,7 @@ impl Reader {
         end: &[u8],
         limit: usize,
         operation: Option<&str>,
+        overflow: &str,
     ) -> Result<Bytes> {
         let mut scan = 0;
         loop {
@@ -151,32 +158,47 @@ impl Reader {
                 return Ok(line);
             }
             if upto >= limit {
-                return Err(violation("HTTP/1.1 response metadata too large"));
+                return Err(violation(overflow));
             }
             scan = upto.saturating_sub(end.len() - 1);
             self.more(io, operation).await?;
         }
     }
 
-    async fn headers(&mut self, io: &AnyByteTransport, operation: Option<&str>) -> Result<()> {
+    async fn headers(&mut self, io: &AnyByteTransport, download: bool) -> Result<()> {
+        let operation = download.then_some("response read");
         let mut remaining = MAX_HEAD;
         while matches!(self.body, Body::Pending) {
-            let head = self.through(io, b"\r\n\r\n", remaining, operation).await?;
+            let head = self
+                .through(
+                    io,
+                    b"\r\n\r\n",
+                    remaining,
+                    operation,
+                    "response headers too large",
+                )
+                .await?;
             remaining -= head.len() + 4;
             let malformed = || violation("malformed HTTP/1.1 response");
             let mut lines = std::str::from_utf8(&head)
-                .map_err(|_| malformed())?
+                .map_err(|_| violation("response headers could not be decoded"))?
                 .split("\r\n");
-            let code = lines
-                .next()
-                .and_then(|line| line.strip_prefix("HTTP/1.1 "))
+            let line = lines.next().unwrap_or_default();
+            let code = line
+                .strip_prefix("HTTP/1.1 ")
                 .and_then(|s| s.split(' ').next())
                 .ok_or_else(malformed)?;
             let status = StatusCode::from_bytes(code.as_bytes()).map_err(|_| malformed())?;
             if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
                 continue;
             }
-            check_status(status)?;
+            if status != StatusCode::OK {
+                return Err(if download {
+                    violation(&format!("expected HTTP 200, got {line}"))
+                } else {
+                    upload_rejected(status)
+                });
+            }
             let mut length = None;
             let mut chunked = false;
             for line in lines {
@@ -205,7 +227,7 @@ impl Reader {
     }
 
     async fn read(&mut self, io: &AnyByteTransport) -> Result<Option<Bytes>> {
-        self.headers(io, None).await?;
+        self.headers(io, false).await?;
         loop {
             match self.body {
                 Body::Pending => unreachable!(),
@@ -227,13 +249,15 @@ impl Reader {
                     return Ok(Some(self.buffer.split_to(n).freeze()));
                 }
                 Body::ChunkHeader => {
-                    let line = self.through(io, b"\r\n", 8192, None).await?;
+                    let line = self
+                        .through(io, b"\r\n", 8192, None, "malformed chunked framing")
+                        .await?;
                     let size = line.split(|b| *b == b';').next().unwrap();
                     let size = std::str::from_utf8(size)
                         .ok()
                         .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
                         .and_then(|s| usize::from_str_radix(s, 16).ok())
-                        .ok_or_else(|| violation("invalid HTTP chunk size"))?;
+                        .ok_or_else(|| violation("malformed chunked framing"))?;
                     self.body = if size == 0 {
                         Body::Trailers(MAX_HEAD)
                     } else {
@@ -245,13 +269,15 @@ impl Reader {
                         self.more(io, None).await?;
                     }
                     if !self.buffer.starts_with(b"\r\n") {
-                        return Err(violation("invalid HTTP chunk terminator"));
+                        return Err(violation("malformed chunked framing"));
                     }
                     self.buffer.advance(2);
                     self.body = Body::ChunkHeader;
                 }
                 Body::Trailers(left) => {
-                    let line = self.through(io, b"\r\n", left, None).await?;
+                    let line = self
+                        .through(io, b"\r\n", left, None, "malformed chunked framing")
+                        .await?;
                     self.body = if line.is_empty() {
                         Body::Done
                     } else {

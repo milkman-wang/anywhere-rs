@@ -225,7 +225,7 @@ impl Network {
         }
         engine
             .migrate(socket.path, immediate, now)
-            .map_err(connection_error)?;
+            .map_err(|error| connection_error(format!("migration rejected ({error})")))?;
         let (completion, received) = oneshot::channel();
         self.probe = Some(Probe {
             path: socket.path,

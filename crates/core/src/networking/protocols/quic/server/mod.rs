@@ -263,7 +263,7 @@ impl QuicServer {
             .build(timestamp())
             .map_err(connection_error)?;
         self.limit_handshakes();
-        let shared = Shared::new(engine, info, None);
+        let shared = Shared::new(engine, info, None, path.remote.to_string());
         let (queue, packets) = mpsc::channel(BACKLOG);
         let carrier = Carrier::<UdpTransport>::Accepted(Accepted {
             packets: Mutex::new(packets),

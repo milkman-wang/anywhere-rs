@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use super::invalid;
-use crate::Result;
+use super::{error, invalid};
+use crate::{ProxyError, Result};
 
 pub(super) const CHUNK: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
@@ -28,11 +28,13 @@ pub(super) fn encode(data: &[u8], multi: bool) -> Bytes {
 pub(super) fn decode(buffer: &mut BytesMut, multi: bool) -> Result<Option<Bytes>> {
     while buffer.len() >= 5 {
         if buffer[0] != 0 {
-            return Err(invalid("unsupported gRPC compression flag"));
+            return Err(error(ProxyError::Unsupported {
+                feature: "compressed messages".into(),
+            }));
         }
         let length = (&buffer[1..5]).get_u32() as usize;
         if length > MAX_MESSAGE {
-            return Err(invalid("gRPC message exceeds 16 MiB"));
+            return Err(invalid("gRPC frame buffer overflow"));
         }
         if buffer.len() < 5 + length {
             break;
@@ -50,22 +52,28 @@ fn decode_hunk(mut message: Bytes, multi: bool) -> Result<Bytes> {
     let mut last = Bytes::new();
     let mut combined = BytesMut::new();
     while !message.is_empty() {
-        let tag = varint(&mut message)?;
+        let tag = varint(&mut message, "truncated protobuf tag")?;
         if !(8..=u64::from(u32::MAX)).contains(&tag) || (tag >> 3 == 1 && tag != 10) {
             return Err(invalid("invalid protobuf field"));
         }
         let count = match tag & 7 {
             0 => {
-                varint(&mut message)?;
+                varint(&mut message, "truncated varint field")?;
                 continue;
             }
             1 => 8,
-            2 => varint(&mut message)?,
+            2 => varint(&mut message, "truncated protobuf length")?,
             5 => 4,
-            _ => return Err(invalid("unsupported protobuf wire type")),
+            wire => {
+                return Err(invalid(&format!("unknown protobuf wire type {wire}")));
+            }
         };
         if count > message.len() as u64 {
-            return Err(invalid("truncated protobuf field"));
+            return Err(invalid(match tag & 7 {
+                1 => "truncated fixed64 field",
+                5 => "truncated fixed32 field",
+                _ => "truncated protobuf value",
+            }));
         }
         let field = message.split_to(count as usize);
         if tag == 10 {
@@ -83,11 +91,11 @@ fn decode_hunk(mut message: Bytes, multi: bool) -> Result<Bytes> {
     }
 }
 
-fn varint(data: &mut Bytes) -> Result<u64> {
+fn varint(data: &mut Bytes, truncated: &str) -> Result<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         if data.is_empty() {
-            return Err(invalid("truncated protobuf varint"));
+            return Err(invalid(truncated));
         }
         let byte = data.get_u8();
         if shift == 63 && byte > 1 {
@@ -98,5 +106,5 @@ fn varint(data: &mut Bytes) -> Result<u64> {
             return Ok(value);
         }
     }
-    Err(invalid("protobuf varint overflow"))
+    Err(invalid(truncated))
 }

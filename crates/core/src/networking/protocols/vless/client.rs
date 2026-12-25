@@ -53,8 +53,8 @@ fn destination(data: &mut BytesMut, host: &str, port: u16) -> Result<()> {
     } else {
         data.put_u8(2);
         data.put_u8(u8::try_from(host.len()).map_err(|_| {
-            error(ProxyError::InvalidConfiguration {
-                detail: "destination name too long".into(),
+            error(ProxyError::ProtocolViolation {
+                detail: "destination host exceeds 255 bytes".into(),
             })
         })?);
         data.extend_from_slice(host.as_bytes());
@@ -86,7 +86,12 @@ impl<'a> VlessClient<'a> {
                 || (encryption.is_none() && matches!(settings.security, XraySecurityLayer::None)))
         {
             return Err(error(ProxyError::InvalidConfiguration {
-                detail: "Vision requires RAW with TLS 1.3 or Reality, or VLESS encryption".into(),
+                detail: if settings.transport_supports_vision() {
+                    "Vision requires outer TLS or REALITY transport"
+                } else {
+                    "Vision requires RAW with TLS 1.3 or Reality, or VLESS encryption"
+                }
+                .into(),
             }));
         }
         let required = alpn(&settings.transport);
@@ -293,8 +298,8 @@ impl<'a> VlessClient<'a> {
         }
         if self.vision_initial.is_some() && self.encryption.is_none() && !record.is_tls13() {
             record.cancel();
-            return Err(error(ProxyError::HandshakeFailed {
-                detail: "Vision requires TLS 1.3".into(),
+            return Err(error(ProxyError::ProtocolViolation {
+                detail: "Vision requires outer TLS 1.3, found tls12".into(),
             }));
         }
         Ok(AnyByteTransport::new(record))

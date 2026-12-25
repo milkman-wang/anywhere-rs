@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use super::protocol::Request;
 use super::session::Session;
@@ -16,7 +16,7 @@ use crate::networking::protocols::core::{
 };
 use crate::networking::protocols::tls::TlsClient;
 use crate::networking::transport::{AnyByteTransport, Dialer};
-use crate::{ProxyError, Result, Traced, Wire};
+use crate::{AnywhereError, ProxyError, Result, Traced, TransportError, TransportOperation, Wire};
 
 const MAX_SESSIONS: usize = 128;
 
@@ -150,7 +150,7 @@ impl Pool {
             .ok_or_else(|| error(ProxyError::NotReady))?;
         let client = TlsClient::new(tls.clone(), dialer.clone());
         let opened = async {
-            let session = handshake_timeout(dialer, Wire::AnyTls, async {
+            let session = timeout(dialer.connect_timeout(), async {
                 let transport = if let Some(tunnel) = tunnel {
                     AnyByteTransport::new(
                         client
@@ -167,8 +167,19 @@ impl Pool {
                 };
                 Session::start(transport, &settings.password).await
             })
-            .await?;
-            let stream = session.reserve().ok_or_else(closed)?;
+            .await
+            .map_err(|_| {
+                AnywhereError::Transport(TransportError::TimedOut {
+                    operation: TransportOperation::Connect,
+                    endpoint: None,
+                    detail: Some("AnyTLS session dial".into()),
+                })
+            })??;
+            let stream = session.reserve().ok_or_else(|| {
+                error(ProxyError::ConnectionClosed {
+                    detail: Some("failed to open a stream".into()),
+                })
+            })?;
             Ok::<_, crate::Error>((session, stream))
         };
         let (session, stream) = opened.await.traced(Wire::AnyTls, "stream open", None)?;

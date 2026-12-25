@@ -1,6 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use anywhere_core::utilities::log_buffer::{LogEntry, LogLevel as Level};
+use anywhere_core::utilities::traced_error::Frame;
 use anywhere_engine::{FlowReport, FlowState as State, Protocol};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -125,6 +126,23 @@ impl From<Level> for LogLevel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LogFrame {
+    pub layer: String,
+    pub operation: String,
+    pub subject: Option<String>,
+}
+
+impl From<&Frame> for LogFrame {
+    fn from(frame: &Frame) -> Self {
+        Self {
+            layer: frame.layer.raw_value().to_owned(),
+            operation: frame.operation.clone(),
+            subject: frame.subject.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LogRecord {
     pub timestamp_ms: u64,
     pub level: LogLevel,
@@ -133,7 +151,7 @@ pub struct LogRecord {
     pub message: String,
     pub cause: Option<String>,
     pub layer: Option<String>,
-    pub trace: Vec<String>,
+    pub trace: Vec<LogFrame>,
     pub request_id: Option<u64>,
     pub headline: String,
     pub report: String,
@@ -151,11 +169,7 @@ impl From<LogEntry> for LogRecord {
             message: entry.message,
             cause: entry.cause,
             layer: entry.layer.map(|layer| layer.raw_value().to_owned()),
-            trace: entry
-                .trace
-                .iter()
-                .map(|frame| frame.description())
-                .collect(),
+            trace: entry.trace.iter().map(LogFrame::from).collect(),
             request_id: entry.request,
         }
     }

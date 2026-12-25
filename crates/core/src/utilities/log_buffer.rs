@@ -8,6 +8,8 @@ use super::traced_error::{Error, Frame};
 const RETENTION: Duration = Duration::from_secs(300);
 const MAX_ENTRIES: usize = 200;
 
+static SINK: Mutex<Option<LogBuffer>> = Mutex::new(None);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
     Info,
@@ -26,6 +28,8 @@ pub struct LogEntry {
     pub layer: Option<LogScope>,
     pub trace: Vec<Frame>,
     pub request: Option<u64>,
+    /// How many entries this one stands for.
+    pub count: usize,
 }
 
 impl LogEntry {
@@ -40,6 +44,7 @@ impl LogEntry {
             layer: None,
             trace: Vec::new(),
             request: None,
+            count: 1,
         }
     }
 
@@ -114,10 +119,12 @@ impl LogBuffer {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn append(&self, entry: LogEntry) {
+    pub fn append(&self, mut entry: LogEntry) {
         let mut entries = self.lock();
-        if let Some(index) = entries.iter().rposition(|logged| logged.repeats(&entry)) {
-            entries.remove(index);
+        if let Some(index) = entries.iter().rposition(|logged| logged.repeats(&entry))
+            && let Some(repeated) = entries.remove(index)
+        {
+            entry.count += repeated.count;
         }
         entries.push_back(entry);
         compact(&mut entries);
@@ -129,8 +136,51 @@ impl LogBuffer {
         entries.iter().cloned().collect()
     }
 
+    /// Removes and returns the entries.
+    pub fn drain(&self) -> Vec<LogEntry> {
+        self.lock().drain(..).collect()
+    }
+
     pub fn clear(&self) {
         self.lock().clear();
+    }
+
+    pub fn install_as_sink(&self) {
+        *sink() = Some(self.clone());
+    }
+
+    pub fn remove_as_sink(&self) {
+        let mut sink = sink();
+        if sink
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(&installed.0, &self.0))
+        {
+            *sink = None;
+        }
+    }
+}
+
+fn sink() -> MutexGuard<'static, Option<LogBuffer>> {
+    SINK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn log(entry: LogEntry) {
+    let installed = sink().clone();
+    if let Some(buffer) = installed {
+        buffer.append(entry);
+    }
+}
+
+pub fn warning(scope: LogScope, message: impl Into<String>, subject: Option<String>) {
+    log(LogEntry {
+        subject,
+        ..LogEntry::new(LogLevel::Warning, scope, message)
+    });
+}
+
+pub fn report(scope: LogScope, message: impl Into<String>, subject: Option<String>, error: &Error) {
+    if let Some(entry) = LogEntry::failure(scope, message, subject, error, None) {
+        log(entry);
     }
 }
 
