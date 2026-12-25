@@ -63,6 +63,10 @@ pub(super) fn linux_tuning(tuning: &mut QuicTuning, buffers: Option<&str>) {
     params.initial_max_stream_data_bidi_remote = MIB;
     params.initial_max_stream_data_uni = MIB;
     params.initial_max_data = 3 * MIB / 2;
+    // quic-go settles its packet size by bisecting up to this limit: 1451 ends at 1440 where the
+    // default 1452 ends at 1441. UU splits packets in half, and halves of an odd size differ by a
+    // byte, which stops UDP GRO at every pair.
+    params.max_udp_payload_size = 1451;
     if buffers == Some("small") {
         settings.max_stream_window = 2 * MIB;
         settings.max_connection_window = 3 * MIB;
